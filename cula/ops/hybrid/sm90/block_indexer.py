@@ -32,8 +32,9 @@ import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
 import cutlass.cute.nvgpu.warpgroup as warpgroup
+import cutlass.memory as cutlass_memory
 import cutlass.pipeline as pipeline
-import cutlass.utils as utils
+import cutlass.tensor_utils as tensor_utils
 import cutlass.utils.hopper_helpers as sm90_utils
 import torch
 from cutlass.cute.nvgpu import cpasync
@@ -60,7 +61,8 @@ _SENTINEL_ID = 0x7FFFFFFF  # INT32_MAX; strictly worse than any valid local bloc
 _NEG_INF = float("-inf")
 
 _supported_cutlass_dsl_versions = SpecifierSet(SUPPORTED_CUTLASS_DSL_SPECIFIER)
-_compiled_indexer_cache: dict[tuple[int, int, int, int, int, int, int, int, bool, bool], object] = {}
+_compiled_indexer_cache: dict[tuple[int, int, int, int, int, int, int, int, int, int, bool, bool], object] = {}
+_dummy_weights_cache: dict[tuple[int, int], torch.Tensor] = {}
 
 
 @cutlass.dsl_user_op
@@ -87,8 +89,13 @@ def _select_schedule_config(
     num_heads: int,
     head_dim: int,
     top_k: int,
-) -> tuple[int, int, int, int, int, int]:
-    """Choose ``(h_pad, k_pad, bn_q, q_per_wg, num_math_wgs, k_stages)`` within SM90 SMEM."""
+) -> tuple[int, int, int, int, int, int, int]:
+    """Choose ``(h_pad, k_pad, cand_cap, bn_q, q_per_wg, num_math_wgs, k_stages)`` within SM90 SMEM.
+
+    When ``cand_cap < k_pad``, the kernel uses Partial Batcher Merge (sorting only ``cand_cap``
+    elements and merging into the bottom ``cand_cap`` slots of ``top[0..k_pad-1]``), reducing
+    per-query Top-K SMEM so small-H configs (``H=4/16``) saturate all WGMMA N-columns.
+    """
 
     h_pad = _next_pow2(num_heads)
     # Since each K-tile produces BM_K = 64 blocks, K_PAD >= 64 guarantees every tile fits after <=1 flush.
@@ -96,12 +103,16 @@ def _select_schedule_config(
     if k_pad > 2048:
         raise ValueError(f"top_k={top_k} exceeds maximum supported 2048")
 
-    topk_bytes_per_q = 16 * k_pad  # top_scores, top_ids, cand_scores, cand_ids
     k_stage_bytes = _BM_K * head_dim * 2
-    fixed_overhead = 2048  # mbarriers + weights + double-buffered warp counts + alignment
+    fixed_overhead = 2560  # mbarriers + weights + double-buffered warp counts + q-state + alignment
 
-    # Prefer 2 math WGs (shared TMA K stream) and BN_Q=128 (high K reuse, m64n128k16 WGMMA).
-    # Cap Q_PER_WG at 16 so register/unroll pressure stays tight for small H.
+    cand_caps: list[int] = [k_pad]
+    for c in (256, 128):
+        if c < k_pad and c not in cand_caps:
+            cand_caps.append(c)
+
+    # Prefer 2 math WGs (shared TMA K stream), full BN_Q saturation, largest q_per_wg, and largest cand_cap.
+    # Only shrink cand_cap (< k_pad) when needed to saturate at least 64 WGMMA N-columns (e.g. small H).
     for num_math_wgs in (2, 1):
         for bn_q in (128, 64):
             max_q = min(16, bn_q // h_pad)
@@ -110,17 +121,19 @@ def _select_schedule_config(
             q_smem_per_wg = bn_q * head_dim * 2
             q_cap = max_q
             while q_cap >= 1:
-                # Only allow bn_q=128 if we actually use >64 columns (or h_pad==64 & q_cap==2).
                 if bn_q == 128 and q_cap * h_pad <= 64:
                     break
-                per_wg_bytes = (
-                    ((q_smem_per_wg + 1023) // 1024) * 1024
-                    + ((q_cap * topk_bytes_per_q + 1023) // 1024) * 1024
-                )
-                base_bytes = fixed_overhead + num_math_wgs * per_wg_bytes
-                for k_stages in (4, 3, 2):
-                    if base_bytes + k_stages * k_stage_bytes <= SM90_OPTIN_SMEM_LIMIT_BYTES:
-                        return h_pad, k_pad, bn_q, q_cap, num_math_wgs, k_stages
+                allowed_caps = [k_pad] if (bn_q == 128) else cand_caps
+                for cand_cap in allowed_caps:
+                    topk_bytes_per_q = 8 * k_pad + 8 * cand_cap
+                    per_wg_bytes = (
+                        ((q_smem_per_wg + 1023) // 1024) * 1024
+                        + ((q_cap * topk_bytes_per_q + 1023) // 1024) * 1024
+                    )
+                    base_bytes = fixed_overhead + num_math_wgs * per_wg_bytes
+                    for k_stages in (4, 3, 2):
+                        if base_bytes + k_stages * k_stage_bytes <= SM90_OPTIN_SMEM_LIMIT_BYTES:
+                            return h_pad, k_pad, cand_cap, bn_q, q_cap, num_math_wgs, k_stages
                 if q_cap == 1:
                     break
                 q_cap //= 2
@@ -353,6 +366,7 @@ class Sm90BlockIndexerKernel:
         head_dim: int,
         h_pad: int,
         k_pad: int,
+        cand_cap: int,
         bn_q: int,
         q_per_wg: int,
         num_math_wgs: int,
@@ -365,6 +379,7 @@ class Sm90BlockIndexerKernel:
         self.head_dim = head_dim
         self.h_pad = h_pad
         self.k_pad = k_pad
+        self.cand_cap = cand_cap
         self.bm_k = _BM_K
         self.bn_q = bn_q
         self.q_per_wg = q_per_wg
@@ -399,8 +414,8 @@ class Sm90BlockIndexerKernel:
         bf16 = cutlass.BFloat16
         f32 = cutlass.Float32
         i32 = cutlass.Int32
-        k_major = warpgroup.OperandMajorMode.K
-        row_major = utils.LayoutEnum.ROW_MAJOR
+        k_major = cute.nvgpu.OperandMajorMode.K
+        row_major = tensor_utils.LayoutEnum.ROW_MAJOR
 
         # Logical K tensor (total_blocks, D) with unit stride along D (K-major).
         k_gmem_layout = cute.make_layout((total_blocks, self.head_dim), stride=(self.head_dim, 1))
@@ -441,15 +456,22 @@ class Sm90BlockIndexerKernel:
         self.k_tma_bytes = cute.size_in_bytes(bf16, k_stage_layout)
 
         topk_elems = self.num_math_wgs * self.q_per_wg * self.k_pad
+        cand_elems = self.num_math_wgs * self.q_per_wg * self.cand_cap
         weight_elems = self.num_math_wgs * self.bn_q
         # Double-buffered warp counts [num_math_wgs, 2, q_per_wg, 4] -> only 1 barrier per K-tile!
         warp_cnt_elems = self.num_math_wgs * 2 * self.q_per_wg * 4
+        # Per-WG uniform query state in SMEM (prevents register spilling when q_per_wg is 8..16).
+        q_state_elems = self.num_math_wgs * self.q_per_wg
 
         @cute.struct
         class SharedStorage:
             k_mbarriers: cute.struct.MemRange[cutlass.Int64, 2 * self.k_stages]
             weights_smem: cute.struct.Align[cute.struct.MemRange[f32, weight_elems], 16]
             warp_counts: cute.struct.Align[cute.struct.MemRange[i32, warp_cnt_elems], 16]
+            q_valid_blks: cute.struct.Align[cute.struct.MemRange[i32, q_state_elems], 16]
+            q_taus: cute.struct.Align[cute.struct.MemRange[f32, q_state_elems], 16]
+            q_tau_ids: cute.struct.Align[cute.struct.MemRange[i32, q_state_elems], 16]
+            q_flushed: cute.struct.Align[cute.struct.MemRange[i32, q_state_elems], 16]
             q: cute.struct.Align[
                 cute.struct.MemRange[bf16, cute.cosize(q_smem_layout)],
                 SMEM_ALIGNMENT_BYTES,
@@ -460,8 +482,8 @@ class Sm90BlockIndexerKernel:
             ]
             top_scores: cute.struct.Align[cute.struct.MemRange[f32, topk_elems], 128]
             top_ids: cute.struct.Align[cute.struct.MemRange[i32, topk_elems], 128]
-            cand_scores: cute.struct.Align[cute.struct.MemRange[f32, topk_elems], 128]
-            cand_ids: cute.struct.Align[cute.struct.MemRange[i32, topk_elems], 128]
+            cand_scores: cute.struct.Align[cute.struct.MemRange[f32, cand_elems], 128]
+            cand_ids: cute.struct.Align[cute.struct.MemRange[i32, cand_elems], 128]
 
         self.shared_storage = SharedStorage
         self.dynamic_smem_bytes = SharedStorage.size_in_bytes()
@@ -489,7 +511,6 @@ class Sm90BlockIndexerKernel:
             cluster=(1, 1, 1),
             smem=self.dynamic_smem_bytes,
             stream=stream,
-            min_blocks_per_mp=1,
         )
 
     @staticmethod
@@ -527,6 +548,31 @@ class Sm90BlockIndexerKernel:
 
     @staticmethod
     @cute.jit
+    def _bitonic_cas_asc(
+        s_sc: cute.Tensor,
+        s_id: cute.Tensor,
+        base_off: cutlass.Int32,
+        p: cutlass.Int32,
+        shift: int,
+        stride: int,
+    ):
+        blk = p >> cutlass.Int32(shift)
+        in_blk = p & cutlass.Int32(stride - 1)
+        lo = blk * cutlass.Int32(2 * stride) + in_blk
+        hi = lo + cutlass.Int32(stride)
+        s_lo = s_sc[base_off + lo]
+        i_lo = s_id[base_off + lo]
+        s_hi = s_sc[base_off + hi]
+        i_hi = s_id[base_off + hi]
+        lo_better = (s_lo > s_hi) | ((s_lo == s_hi) & (i_lo < i_hi))
+        if lo_better:
+            s_sc[base_off + lo] = s_hi
+            s_id[base_off + lo] = i_hi
+            s_sc[base_off + hi] = s_lo
+            s_id[base_off + hi] = i_lo
+
+    @staticmethod
+    @cute.jit
     def _bitonic_cas_desc(
         s_sc: cute.Tensor,
         s_id: cute.Tensor,
@@ -550,91 +596,689 @@ class Sm90BlockIndexerKernel:
             s_sc[base_off + hi] = s_lo
             s_id[base_off + hi] = i_lo
 
+    @staticmethod
+    @cute.jit
+    def _warp_bitonic_step(
+        s: cutlass.Float32,
+        idx: cutlass.Int32,
+        lane: cutlass.Int32,
+        stride: int,
+        want_asc: cutlass.Boolean,
+    ) -> tuple[cutlass.Float32, cutlass.Int32]:
+        ps = cute.arch.shuffle_sync_bfly(s, offset=stride)
+        pi = cute.arch.shuffle_sync_bfly(idx, offset=stride)
+        is_lo = (lane & cutlass.Int32(stride)) == cutlass.Int32(0)
+        keep_better = is_lo ^ want_asc
+        partner_better = (ps > s) | ((ps == s) & (pi < idx))
+        self_better = (s > ps) | ((s == ps) & (idx < pi))
+        take_partner = partner_better if keep_better else self_better
+        out_s = ps if take_partner else s
+        out_i = pi if take_partner else idx
+        return out_s, out_i
+
+    @staticmethod
+    @cute.jit
+    def _warp_bitonic_sort32(
+        s_sc: cute.Tensor,
+        s_id: cute.Tensor,
+        base_off: cutlass.Int32,
+        seg_id: cutlass.Int32,
+        lane: cutlass.Int32,
+        cand_cnt: cutlass.Int32,
+    ):
+        neg_inf = cutlass.Float32(_NEG_INF)
+        sent_id = cutlass.Int32(_SENTINEL_ID)
+        elem_idx = seg_id * cutlass.Int32(32) + lane
+        s = s_sc[base_off + elem_idx] if elem_idx < cand_cnt else neg_inf
+        i = s_id[base_off + elem_idx] if elem_idx < cand_cnt else sent_id
+        # stage 0 (size=2)
+        w0 = (lane & cutlass.Int32(2)) == cutlass.Int32(0)
+        s, i = Sm90BlockIndexerKernel._warp_bitonic_step(s, i, lane, 1, w0)
+        # stage 1 (size=4)
+        w1 = (lane & cutlass.Int32(4)) == cutlass.Int32(0)
+        s, i = Sm90BlockIndexerKernel._warp_bitonic_step(s, i, lane, 2, w1)
+        s, i = Sm90BlockIndexerKernel._warp_bitonic_step(s, i, lane, 1, w1)
+        # stage 2 (size=8)
+        w2 = (lane & cutlass.Int32(8)) == cutlass.Int32(0)
+        s, i = Sm90BlockIndexerKernel._warp_bitonic_step(s, i, lane, 4, w2)
+        s, i = Sm90BlockIndexerKernel._warp_bitonic_step(s, i, lane, 2, w2)
+        s, i = Sm90BlockIndexerKernel._warp_bitonic_step(s, i, lane, 1, w2)
+        # stage 3 (size=16)
+        w3 = (lane & cutlass.Int32(16)) == cutlass.Int32(0)
+        s, i = Sm90BlockIndexerKernel._warp_bitonic_step(s, i, lane, 8, w3)
+        s, i = Sm90BlockIndexerKernel._warp_bitonic_step(s, i, lane, 4, w3)
+        s, i = Sm90BlockIndexerKernel._warp_bitonic_step(s, i, lane, 2, w3)
+        s, i = Sm90BlockIndexerKernel._warp_bitonic_step(s, i, lane, 1, w3)
+        # stage 4 (size=32)
+        w4 = (seg_id & cutlass.Int32(1)) == cutlass.Int32(0)
+        s, i = Sm90BlockIndexerKernel._warp_bitonic_step(s, i, lane, 16, w4)
+        s, i = Sm90BlockIndexerKernel._warp_bitonic_step(s, i, lane, 8, w4)
+        s, i = Sm90BlockIndexerKernel._warp_bitonic_step(s, i, lane, 4, w4)
+        s, i = Sm90BlockIndexerKernel._warp_bitonic_step(s, i, lane, 2, w4)
+        s, i = Sm90BlockIndexerKernel._warp_bitonic_step(s, i, lane, 1, w4)
+        s_sc[base_off + elem_idx] = s
+        s_id[base_off + elem_idx] = i
+
+    @staticmethod
+    @cute.jit
+    def _warp_bitonic_merge32(
+        s_sc: cute.Tensor,
+        s_id: cute.Tensor,
+        base_off: cutlass.Int32,
+        seg_base: cutlass.Int32,
+        lane: cutlass.Int32,
+        want_asc: cutlass.Boolean,
+    ):
+        addr = base_off + seg_base + lane
+        s = s_sc[addr]
+        i = s_id[addr]
+        s, i = Sm90BlockIndexerKernel._warp_bitonic_step(s, i, lane, 16, want_asc)
+        s, i = Sm90BlockIndexerKernel._warp_bitonic_step(s, i, lane, 8, want_asc)
+        s, i = Sm90BlockIndexerKernel._warp_bitonic_step(s, i, lane, 4, want_asc)
+        s, i = Sm90BlockIndexerKernel._warp_bitonic_step(s, i, lane, 2, want_asc)
+        s, i = Sm90BlockIndexerKernel._warp_bitonic_step(s, i, lane, 1, want_asc)
+        s_sc[addr] = s
+        s_id[addr] = i
+
+    @staticmethod
+    @cute.jit
+    def _reg_cas(
+        s_lo: cutlass.Float32,
+        i_lo: cutlass.Int32,
+        s_hi: cutlass.Float32,
+        i_hi: cutlass.Int32,
+        want_asc: cutlass.Boolean,
+    ) -> tuple[cutlass.Float32, cutlass.Int32, cutlass.Float32, cutlass.Int32]:
+        lo_better = (s_lo > s_hi) | ((s_lo == s_hi) & (i_lo < i_hi))
+        hi_better = (s_hi > s_lo) | ((s_hi == s_lo) & (i_hi < i_lo))
+        do_swap = lo_better if want_asc else hi_better
+        o_slo = s_hi if do_swap else s_lo
+        o_ilo = i_hi if do_swap else i_lo
+        o_shi = s_lo if do_swap else s_hi
+        o_ihi = i_lo if do_swap else i_hi
+        return o_slo, o_ilo, o_shi, o_ihi
+
+    @staticmethod
+    @cute.jit
+    def _warp_merge32_regs(
+        s: cutlass.Float32,
+        i: cutlass.Int32,
+        lane: cutlass.Int32,
+        want_asc: cutlass.Boolean,
+    ) -> tuple[cutlass.Float32, cutlass.Int32]:
+        s, i = Sm90BlockIndexerKernel._warp_bitonic_step(s, i, lane, 16, want_asc)
+        s, i = Sm90BlockIndexerKernel._warp_bitonic_step(s, i, lane, 8, want_asc)
+        s, i = Sm90BlockIndexerKernel._warp_bitonic_step(s, i, lane, 4, want_asc)
+        s, i = Sm90BlockIndexerKernel._warp_bitonic_step(s, i, lane, 2, want_asc)
+        s, i = Sm90BlockIndexerKernel._warp_bitonic_step(s, i, lane, 1, want_asc)
+        return s, i
+
+    @staticmethod
+    @cute.jit
+    def _warp_sort16_regs(
+        s: cutlass.Float32,
+        i: cutlass.Int32,
+        lane: cutlass.Int32,
+    ) -> tuple[cutlass.Float32, cutlass.Int32]:
+        w0 = (lane & cutlass.Int32(2)) == cutlass.Int32(0)
+        s, i = Sm90BlockIndexerKernel._warp_bitonic_step(s, i, lane, 1, w0)
+        w1 = (lane & cutlass.Int32(4)) == cutlass.Int32(0)
+        s, i = Sm90BlockIndexerKernel._warp_bitonic_step(s, i, lane, 2, w1)
+        s, i = Sm90BlockIndexerKernel._warp_bitonic_step(s, i, lane, 1, w1)
+        w2 = (lane & cutlass.Int32(8)) == cutlass.Int32(0)
+        s, i = Sm90BlockIndexerKernel._warp_bitonic_step(s, i, lane, 4, w2)
+        s, i = Sm90BlockIndexerKernel._warp_bitonic_step(s, i, lane, 2, w2)
+        s, i = Sm90BlockIndexerKernel._warp_bitonic_step(s, i, lane, 1, w2)
+        w3 = (lane & cutlass.Int32(16)) == cutlass.Int32(0)
+        s, i = Sm90BlockIndexerKernel._warp_bitonic_step(s, i, lane, 8, w3)
+        s, i = Sm90BlockIndexerKernel._warp_bitonic_step(s, i, lane, 4, w3)
+        s, i = Sm90BlockIndexerKernel._warp_bitonic_step(s, i, lane, 2, w3)
+        s, i = Sm90BlockIndexerKernel._warp_bitonic_step(s, i, lane, 1, w3)
+        return s, i
+
+    @staticmethod
+    @cute.jit
+    def _warp_bitonic_sort128(
+        s_sc: cute.Tensor,
+        s_id: cute.Tensor,
+        base_off: cutlass.Int32,
+        seg_id: cutlass.Int32,
+        lane: cutlass.Int32,
+        cand_cnt: cutlass.Int32,
+    ):
+        """Sort a 128-element segment across 32 warp lanes (4 elems/lane) with ZERO barriers."""
+        neg_inf = cutlass.Float32(_NEG_INF)
+        sent_id = cutlass.Int32(_SENTINEL_ID)
+        seg_base = seg_id * cutlass.Int32(128)
+        e0 = seg_base + lane
+        e1 = e0 + cutlass.Int32(32)
+        e2 = e0 + cutlass.Int32(64)
+        e3 = e0 + cutlass.Int32(96)
+        s0 = s_sc[base_off + e0] if e0 < cand_cnt else neg_inf
+        i0 = s_id[base_off + e0] if e0 < cand_cnt else sent_id
+        s1 = s_sc[base_off + e1] if e1 < cand_cnt else neg_inf
+        i1 = s_id[base_off + e1] if e1 < cand_cnt else sent_id
+        s2 = s_sc[base_off + e2] if e2 < cand_cnt else neg_inf
+        i2 = s_id[base_off + e2] if e2 < cand_cnt else sent_id
+        s3 = s_sc[base_off + e3] if e3 < cand_cnt else neg_inf
+        i3 = s_id[base_off + e3] if e3 < cand_cnt else sent_id
+
+        # stages 0..3 (size=2,4,8,16)
+        s0, i0 = Sm90BlockIndexerKernel._warp_sort16_regs(s0, i0, lane)
+        s1, i1 = Sm90BlockIndexerKernel._warp_sort16_regs(s1, i1, lane)
+        s2, i2 = Sm90BlockIndexerKernel._warp_sort16_regs(s2, i2, lane)
+        s3, i3 = Sm90BlockIndexerKernel._warp_sort16_regs(s3, i3, lane)
+
+        # stage 4 (size=32): [0..31] asc, [32..63] desc, [64..95] asc, [96..127] desc
+        t_true = cutlass.Boolean(True)
+        t_false = cutlass.Boolean(False)
+        s0, i0 = Sm90BlockIndexerKernel._warp_merge32_regs(s0, i0, lane, t_true)
+        s1, i1 = Sm90BlockIndexerKernel._warp_merge32_regs(s1, i1, lane, t_false)
+        s2, i2 = Sm90BlockIndexerKernel._warp_merge32_regs(s2, i2, lane, t_true)
+        s3, i3 = Sm90BlockIndexerKernel._warp_merge32_regs(s3, i3, lane, t_false)
+
+        # stage 5 (size=64): [0..63] asc, [64..127] desc (stride=32 is local register CAS!)
+        s0, i0, s1, i1 = Sm90BlockIndexerKernel._reg_cas(s0, i0, s1, i1, t_true)
+        s2, i2, s3, i3 = Sm90BlockIndexerKernel._reg_cas(s2, i2, s3, i3, t_false)
+        s0, i0 = Sm90BlockIndexerKernel._warp_merge32_regs(s0, i0, lane, t_true)
+        s1, i1 = Sm90BlockIndexerKernel._warp_merge32_regs(s1, i1, lane, t_true)
+        s2, i2 = Sm90BlockIndexerKernel._warp_merge32_regs(s2, i2, lane, t_false)
+        s3, i3 = Sm90BlockIndexerKernel._warp_merge32_regs(s3, i3, lane, t_false)
+
+        # stage 6 (size=128): direction determined by (seg_id & 1) == 0 (stride=64,32 local!)
+        w6 = (seg_id & cutlass.Int32(1)) == cutlass.Int32(0)
+        s0, i0, s2, i2 = Sm90BlockIndexerKernel._reg_cas(s0, i0, s2, i2, w6)
+        s1, i1, s3, i3 = Sm90BlockIndexerKernel._reg_cas(s1, i1, s3, i3, w6)
+        s0, i0, s1, i1 = Sm90BlockIndexerKernel._reg_cas(s0, i0, s1, i1, w6)
+        s2, i2, s3, i3 = Sm90BlockIndexerKernel._reg_cas(s2, i2, s3, i3, w6)
+        s0, i0 = Sm90BlockIndexerKernel._warp_merge32_regs(s0, i0, lane, w6)
+        s1, i1 = Sm90BlockIndexerKernel._warp_merge32_regs(s1, i1, lane, w6)
+        s2, i2 = Sm90BlockIndexerKernel._warp_merge32_regs(s2, i2, lane, w6)
+        s3, i3 = Sm90BlockIndexerKernel._warp_merge32_regs(s3, i3, lane, w6)
+
+        s_sc[base_off + e0] = s0
+        s_id[base_off + e0] = i0
+        s_sc[base_off + e1] = s1
+        s_id[base_off + e1] = i1
+        s_sc[base_off + e2] = s2
+        s_id[base_off + e2] = i2
+        s_sc[base_off + e3] = s3
+        s_id[base_off + e3] = i3
+
+    @staticmethod
+    @cute.jit
+    def _warp_bitonic_merge128(
+        s_sc: cute.Tensor,
+        s_id: cute.Tensor,
+        base_off: cutlass.Int32,
+        seg_base: cutlass.Int32,
+        lane: cutlass.Int32,
+        want_asc: cutlass.Boolean,
+    ):
+        """Merge strides 64, 32, 16, 8, 4, 2, 1 in warp registers (ZERO barriers!)."""
+        e0 = seg_base + lane
+        e1 = e0 + cutlass.Int32(32)
+        e2 = e0 + cutlass.Int32(64)
+        e3 = e0 + cutlass.Int32(96)
+        s0, i0 = s_sc[base_off + e0], s_id[base_off + e0]
+        s1, i1 = s_sc[base_off + e1], s_id[base_off + e1]
+        s2, i2 = s_sc[base_off + e2], s_id[base_off + e2]
+        s3, i3 = s_sc[base_off + e3], s_id[base_off + e3]
+
+        s0, i0, s2, i2 = Sm90BlockIndexerKernel._reg_cas(s0, i0, s2, i2, want_asc)
+        s1, i1, s3, i3 = Sm90BlockIndexerKernel._reg_cas(s1, i1, s3, i3, want_asc)
+        s0, i0, s1, i1 = Sm90BlockIndexerKernel._reg_cas(s0, i0, s1, i1, want_asc)
+        s2, i2, s3, i3 = Sm90BlockIndexerKernel._reg_cas(s2, i2, s3, i3, want_asc)
+        s0, i0 = Sm90BlockIndexerKernel._warp_merge32_regs(s0, i0, lane, want_asc)
+        s1, i1 = Sm90BlockIndexerKernel._warp_merge32_regs(s1, i1, lane, want_asc)
+        s2, i2 = Sm90BlockIndexerKernel._warp_merge32_regs(s2, i2, lane, want_asc)
+        s3, i3 = Sm90BlockIndexerKernel._warp_merge32_regs(s3, i3, lane, want_asc)
+
+        s_sc[base_off + e0] = s0
+        s_id[base_off + e0] = i0
+        s_sc[base_off + e1] = s1
+        s_id[base_off + e1] = i1
+        s_sc[base_off + e2] = s2
+        s_id[base_off + e2] = i2
+        s_sc[base_off + e3] = s3
+        s_id[base_off + e3] = i3
+
     @cute.jit
     def _flush_topk_wg(
         self,
         wg_tidx: cutlass.Int32,
+        wg_warp: cutlass.Int32,
+        lane: cutlass.Int32,
         wg_bar: pipeline.NamedBarrier,
         s_top_sc: cute.Tensor,
         s_top_id: cute.Tensor,
         s_cand_sc: cute.Tensor,
         s_cand_id: cute.Tensor,
-        base_off: cutlass.Int32,
+        top_off: cutlass.Int32,
+        cand_off: cutlass.Int32,
         cand_cnt: cutlass.Int32,
+        is_first_flush: cutlass.Boolean,
     ):
-        """Sort cand ascending and Batcher-bitonic-merge into descending top[0..K_PAD-1]."""
+        """128-element warp-register Batcher Bitonic sort + merge (8-11 barriers for P=512)."""
 
         P = self.k_pad
-        neg_inf = cutlass.Float32(_NEG_INF)
-        sent_id = cutlass.Int32(_SENTINEL_ID)
+        C = self.cand_cap
+        log_p = P.bit_length() - 1
+        log_c = C.bit_length() - 1
+        half_p = P // 2
+        half_c = C // 2
+        elems_per_thr_c = (C + THREADS_PER_WARP_GROUP - 1) // THREADS_PER_WARP_GROUP
+        pairs_per_thr_p = (half_p + THREADS_PER_WARP_GROUP - 1) // THREADS_PER_WARP_GROUP
+        pairs_per_thr_c = (half_c + THREADS_PER_WARP_GROUP - 1) // THREADS_PER_WARP_GROUP
 
-        # 1. Pad remaining candidate slots [cand_cnt .. P-1] with (-inf, INT_MAX).
-        elems_per_thr = (P + THREADS_PER_WARP_GROUP - 1) // THREADS_PER_WARP_GROUP
-        for step in cutlass.range_constexpr(elems_per_thr):
-            idx = cutlass.Int32(step * THREADS_PER_WARP_GROUP) + wg_tidx
-            if cutlass.const_expr(P < THREADS_PER_WARP_GROUP):
-                if (idx < cutlass.Int32(P)) & (idx >= cand_cnt):
-                    s_cand_sc[base_off + idx] = neg_inf
-                    s_cand_id[base_off + idx] = sent_id
-            else:
-                if idx >= cand_cnt:
-                    s_cand_sc[base_off + idx] = neg_inf
-                    s_cand_id[base_off + idx] = sent_id
+        # Ensure all prior candidate writes from this WG are visible before warp-register load.
         wg_bar.sync()
 
-        # 2. Bitonic sort cand[0..P-1] ascending (worst at 0, best at P-1).
-        half_p = P // 2
-        pairs_per_thr = (half_p + THREADS_PER_WARP_GROUP - 1) // THREADS_PER_WARP_GROUP
-        log_p = P.bit_length() - 1
+        # 1 + 2. Sort cand[0..C-1] ascending (worst at 0, best at C-1).
+        # Use 128-elem/warp sort only when C >= 512 (so all 4 warps in the WG stay 100% busy);
+        # for C in (64, 128, 256), 32-elem/warp sort saturates all 4 warps!
+        if cutlass.const_expr(C >= 512):
+            num_segs_c128 = C // 128
+            segs_pw_c128 = (num_segs_c128 + 3) // 4
+            for seg_step in cutlass.range_constexpr(segs_pw_c128):
+                seg_id = cutlass.Int32(seg_step * 4) + wg_warp
+                self._warp_bitonic_sort128(s_cand_sc, s_cand_id, cand_off, seg_id, lane, cand_cnt)
+            wg_bar.sync()
 
-        for stage in cutlass.range_constexpr(log_p):
-            size = 1 << (stage + 1)
-            for substage in cutlass.range_constexpr(stage + 1):
-                shift = stage - substage
-                stride = 1 << shift
-                for rep in cutlass.range_constexpr(pairs_per_thr):
-                    p = cutlass.Int32(rep * THREADS_PER_WARP_GROUP) + wg_tidx
-                    if cutlass.const_expr(half_p < THREADS_PER_WARP_GROUP):
-                        if p < cutlass.Int32(half_p):
-                            self._bitonic_cas_cand(s_cand_sc, s_cand_id, base_off, p, shift, stride, size)
+            for stage in cutlass.range_constexpr(7, log_c):
+                size = 1 << (stage + 1)
+                for substage in cutlass.range_constexpr(stage - 6):
+                    shift = stage - substage
+                    stride = 1 << shift
+                    for rep in cutlass.range_constexpr(pairs_per_thr_c):
+                        p = cutlass.Int32(rep * THREADS_PER_WARP_GROUP) + wg_tidx
+                        self._bitonic_cas_cand(s_cand_sc, s_cand_id, cand_off, p, shift, stride, size)
+                    wg_bar.sync()
+
+                for seg_step in cutlass.range_constexpr(segs_pw_c128):
+                    seg_id = cutlass.Int32(seg_step * 4) + wg_warp
+                    want_asc = ((seg_id * cutlass.Int32(128)) & cutlass.Int32(size)) == cutlass.Int32(0)
+                    self._warp_bitonic_merge128(
+                        s_cand_sc, s_cand_id, cand_off, seg_id * cutlass.Int32(128), lane, want_asc
+                    )
+                wg_bar.sync()
+        else:
+            num_segs_c32 = C // 32
+            segs_pw_c32 = (num_segs_c32 + 3) // 4
+            for seg_step in cutlass.range_constexpr(segs_pw_c32):
+                seg_id = cutlass.Int32(seg_step * 4) + wg_warp
+                if cutlass.const_expr(num_segs_c32 < 4):
+                    if seg_id < cutlass.Int32(num_segs_c32):
+                        self._warp_bitonic_sort32(s_cand_sc, s_cand_id, cand_off, seg_id, lane, cand_cnt)
+                else:
+                    self._warp_bitonic_sort32(s_cand_sc, s_cand_id, cand_off, seg_id, lane, cand_cnt)
+            wg_bar.sync()
+
+            for stage in cutlass.range_constexpr(5, log_c):
+                size = 1 << (stage + 1)
+                for substage in cutlass.range_constexpr(stage - 4):
+                    shift = stage - substage
+                    stride = 1 << shift
+                    for rep in cutlass.range_constexpr(pairs_per_thr_c):
+                        p = cutlass.Int32(rep * THREADS_PER_WARP_GROUP) + wg_tidx
+                        if cutlass.const_expr(half_c < THREADS_PER_WARP_GROUP):
+                            if p < cutlass.Int32(half_c):
+                                self._bitonic_cas_cand(s_cand_sc, s_cand_id, cand_off, p, shift, stride, size)
+                        else:
+                            self._bitonic_cas_cand(s_cand_sc, s_cand_id, cand_off, p, shift, stride, size)
+                    wg_bar.sync()
+
+                for seg_step in cutlass.range_constexpr(segs_pw_c32):
+                    seg_id = cutlass.Int32(seg_step * 4) + wg_warp
+                    want_asc = ((seg_id * cutlass.Int32(32)) & cutlass.Int32(size)) == cutlass.Int32(0)
+                    if cutlass.const_expr(num_segs_c32 < 4):
+                        if seg_id < cutlass.Int32(num_segs_c32):
+                            self._warp_bitonic_merge32(
+                                s_cand_sc, s_cand_id, cand_off, seg_id * cutlass.Int32(32), lane, want_asc
+                            )
                     else:
-                        self._bitonic_cas_cand(s_cand_sc, s_cand_id, base_off, p, shift, stride, size)
+                        self._warp_bitonic_merge32(
+                            s_cand_sc, s_cand_id, cand_off, seg_id * cutlass.Int32(32), lane, want_asc
+                        )
                 wg_bar.sync()
 
-        # 3. Pointwise max(top[i], cand[i]) -> top[0..P-1] is bitonic top-P of top U cand.
-        for step in cutlass.range_constexpr(elems_per_thr):
-            idx = cutlass.Int32(step * THREADS_PER_WARP_GROUP) + wg_tidx
-            if cutlass.const_expr(P < THREADS_PER_WARP_GROUP):
-                if idx < cutlass.Int32(P):
-                    ts = s_top_sc[base_off + idx]
-                    ti = s_top_id[base_off + idx]
-                    cs = s_cand_sc[base_off + idx]
-                    ci = s_cand_id[base_off + idx]
+        # Fast path on first flush: reverse ascending cand[0..C-1] into s_top[0..C-1] (0 merge work!).
+        if is_first_flush:
+            for step in cutlass.range_constexpr(elems_per_thr_c):
+                idx = cutlass.Int32(step * THREADS_PER_WARP_GROUP) + wg_tidx
+                rev = cutlass.Int32(C - 1) - idx
+                if cutlass.const_expr(C < THREADS_PER_WARP_GROUP):
+                    if idx < cutlass.Int32(C):
+                        s_top_sc[top_off + idx] = s_cand_sc[cand_off + rev]
+                        s_top_id[top_off + idx] = s_cand_id[cand_off + rev]
+                else:
+                    s_top_sc[top_off + idx] = s_cand_sc[cand_off + rev]
+                    s_top_id[top_off + idx] = s_cand_id[cand_off + rev]
+            wg_bar.sync()
+        else:
+            # 3. Pointwise max of bottom C slots of descending top[P-C..P-1] with ascending cand[0..C-1].
+            tail_off = top_off + cutlass.Int32(P - C)
+            for step in cutlass.range_constexpr(elems_per_thr_c):
+                idx = cutlass.Int32(step * THREADS_PER_WARP_GROUP) + wg_tidx
+                if cutlass.const_expr(C < THREADS_PER_WARP_GROUP):
+                    if idx < cutlass.Int32(C):
+                        ts = s_top_sc[tail_off + idx]
+                        ti = s_top_id[tail_off + idx]
+                        cs = s_cand_sc[cand_off + idx]
+                        ci = s_cand_id[cand_off + idx]
+                        if self._is_better(cs, ci, ts, ti):
+                            s_top_sc[tail_off + idx] = cs
+                            s_top_id[tail_off + idx] = ci
+                else:
+                    ts = s_top_sc[tail_off + idx]
+                    ti = s_top_id[tail_off + idx]
+                    cs = s_cand_sc[cand_off + idx]
+                    ci = s_cand_id[cand_off + idx]
                     if self._is_better(cs, ci, ts, ti):
-                        s_top_sc[base_off + idx] = cs
-                        s_top_id[base_off + idx] = ci
+                        s_top_sc[tail_off + idx] = cs
+                        s_top_id[tail_off + idx] = ci
+            wg_bar.sync()
+
+            # 3b. When C < P, sort tail top[P-C..P-1] ascending so top[0..P-1] is cyclic bitonic.
+            if cutlass.const_expr(C < P):
+                want_asc_tail = cutlass.Boolean(True)
+                if cutlass.const_expr(C >= 512):
+                    num_segs_c128 = C // 128
+                    segs_pw_c128 = (num_segs_c128 + 3) // 4
+                    for mstage in cutlass.range_constexpr(log_c - 7):
+                        shift = log_c - 1 - mstage
+                        stride = 1 << shift
+                        for rep in cutlass.range_constexpr(pairs_per_thr_c):
+                            p = cutlass.Int32(rep * THREADS_PER_WARP_GROUP) + wg_tidx
+                            self._bitonic_cas_asc(s_top_sc, s_top_id, tail_off, p, shift, stride)
+                        wg_bar.sync()
+                    for seg_step in cutlass.range_constexpr(segs_pw_c128):
+                        seg_id = cutlass.Int32(seg_step * 4) + wg_warp
+                        self._warp_bitonic_merge128(
+                            s_top_sc, s_top_id, tail_off, seg_id * cutlass.Int32(128), lane, want_asc_tail
+                        )
+                    wg_bar.sync()
+                else:
+                    num_segs_c32 = C // 32
+                    segs_pw_c32 = (num_segs_c32 + 3) // 4
+                    for mstage in cutlass.range_constexpr(log_c - 5):
+                        shift = log_c - 1 - mstage
+                        stride = 1 << shift
+                        for rep in cutlass.range_constexpr(pairs_per_thr_c):
+                            p = cutlass.Int32(rep * THREADS_PER_WARP_GROUP) + wg_tidx
+                            if cutlass.const_expr(half_c < THREADS_PER_WARP_GROUP):
+                                if p < cutlass.Int32(half_c):
+                                    self._bitonic_cas_asc(s_top_sc, s_top_id, tail_off, p, shift, stride)
+                            else:
+                                self._bitonic_cas_asc(s_top_sc, s_top_id, tail_off, p, shift, stride)
+                        wg_bar.sync()
+                    for seg_step in cutlass.range_constexpr(segs_pw_c32):
+                        seg_id = cutlass.Int32(seg_step * 4) + wg_warp
+                        if cutlass.const_expr(num_segs_c32 < 4):
+                            if seg_id < cutlass.Int32(num_segs_c32):
+                                self._warp_bitonic_merge32(
+                                    s_top_sc, s_top_id, tail_off, seg_id * cutlass.Int32(32), lane, want_asc_tail
+                                )
+                        else:
+                            self._warp_bitonic_merge32(
+                                s_top_sc, s_top_id, tail_off, seg_id * cutlass.Int32(32), lane, want_asc_tail
+                            )
+                    wg_bar.sync()
+
+            # 4. Descending bitonic merge on top[0..P-1]: 128-elem/warp for P>=512, 32-elem/warp for P<=256.
+            want_desc = cutlass.Boolean(False)
+            if cutlass.const_expr(P >= 512):
+                num_segs_p128 = P // 128
+                segs_pw_p128 = (num_segs_p128 + 3) // 4
+                for mstage in cutlass.range_constexpr(log_p - 7):
+                    shift = log_p - 1 - mstage
+                    stride = 1 << shift
+                    for rep in cutlass.range_constexpr(pairs_per_thr_p):
+                        p = cutlass.Int32(rep * THREADS_PER_WARP_GROUP) + wg_tidx
+                        self._bitonic_cas_desc(s_top_sc, s_top_id, top_off, p, shift, stride)
+                    wg_bar.sync()
+                for seg_step in cutlass.range_constexpr(segs_pw_p128):
+                    seg_id = cutlass.Int32(seg_step * 4) + wg_warp
+                    self._warp_bitonic_merge128(
+                        s_top_sc, s_top_id, top_off, seg_id * cutlass.Int32(128), lane, want_desc
+                    )
+                wg_bar.sync()
             else:
-                ts = s_top_sc[base_off + idx]
-                ti = s_top_id[base_off + idx]
-                cs = s_cand_sc[base_off + idx]
-                ci = s_cand_id[base_off + idx]
-                if self._is_better(cs, ci, ts, ti):
-                    s_top_sc[base_off + idx] = cs
-                    s_top_id[base_off + idx] = ci
+                num_segs_p32 = P // 32
+                segs_pw_p32 = (num_segs_p32 + 3) // 4
+                for mstage in cutlass.range_constexpr(log_p - 5):
+                    shift = log_p - 1 - mstage
+                    stride = 1 << shift
+                    for rep in cutlass.range_constexpr(pairs_per_thr_p):
+                        p = cutlass.Int32(rep * THREADS_PER_WARP_GROUP) + wg_tidx
+                        if cutlass.const_expr(half_p < THREADS_PER_WARP_GROUP):
+                            if p < cutlass.Int32(half_p):
+                                self._bitonic_cas_desc(s_top_sc, s_top_id, top_off, p, shift, stride)
+                        else:
+                            self._bitonic_cas_desc(s_top_sc, s_top_id, top_off, p, shift, stride)
+                    wg_bar.sync()
+                for seg_step in cutlass.range_constexpr(segs_pw_p32):
+                    seg_id = cutlass.Int32(seg_step * 4) + wg_warp
+                    if cutlass.const_expr(num_segs_p32 < 4):
+                        if seg_id < cutlass.Int32(num_segs_p32):
+                            self._warp_bitonic_merge32(
+                                s_top_sc, s_top_id, top_off, seg_id * cutlass.Int32(32), lane, want_desc
+                            )
+                    else:
+                        self._warp_bitonic_merge32(
+                            s_top_sc, s_top_id, top_off, seg_id * cutlass.Int32(32), lane, want_desc
+                        )
+                wg_bar.sync()
+
+    @cute.jit
+    def _consume_tile_acc(
+        self,
+        acc: cute.Tensor,
+        kt: cutlass.Int32,
+        math_wg: cutlass.Int32,
+        wg_tidx: cutlass.Int32,
+        wg_warp: cutlass.Int32,
+        lane: cutlass.Int32,
+        group_id: cutlass.Int32,
+        tid_in_grp: cutlass.Int32,
+        b_loc_01: cutlass.Int32,
+        b_loc_23: cutlass.Int32,
+        q_wg_count: cutlass.Int32,
+        wg_topk_base: cutlass.Int32,
+        wg_cand_base: cutlass.Int32,
+        q_state_base: cutlass.Int32,
+        top_k: cutlass.Int32,
+        sm_scale: cutlass.Float32,
+        scale_in_w: cutlass.Boolean,
+        wg_bar: pipeline.NamedBarrier,
+        w_regs: cute.Tensor,
+        cand_cnts: cute.Tensor,
+        q_scores: cute.Tensor,
+        q_loffs: cute.Tensor,
+        s_warp_cnt: cute.Tensor,
+        s_q_valid: cute.Tensor,
+        s_q_tau: cute.Tensor,
+        s_q_tau_id: cute.Tensor,
+        s_q_flushed: cute.Tensor,
+        s_top_sc: cute.Tensor,
+        s_top_id: cute.Tensor,
+        s_cand_sc: cute.Tensor,
+        s_cand_id: cute.Tensor,
+    ):
+        zero_f32 = cutlass.Float32(0.0)
+        b_tile_base = kt * cutlass.Int32(self.bm_k)
+        parity = kt & cutlass.Int32(1)
+        wc_base = (math_wg * cutlass.Int32(2) + parity) * cutlass.Int32(self.q_per_wg * 4)
+        q_keep_mask = cutlass.Int32(0)
+
+        # Pure-register head reduction + warp ballot (ZERO s_reduce SMEM, 2-4 shuffles total!).
+        for ql in cutlass.range_constexpr(self.q_per_wg):
+            if cutlass.Int32(ql) < q_wg_count:
+                if cutlass.const_expr(self.h_pad >= 8):
+                    no_per_q = self.h_pad // 8
+                    no_start = ql * no_per_q
+                    s0 = zero_f32
+                    s1 = zero_f32
+                    for r in cutlass.range_constexpr(no_per_q):
+                        no_i = no_start + r
+                        for ni in cutlass.range_constexpr(2):
+                            v0 = acc[((ni, 0, no_i), 0, 0)]
+                            v1 = acc[((ni, 1, no_i), 0, 0)]
+                            if cutlass.const_expr(self.mode == MODE_DSA):
+                                if ~scale_in_w:
+                                    v0 = v0 * sm_scale
+                                    v1 = v1 * sm_scale
+                                v0 = _fmax_f32(v0, zero_f32)
+                                v1 = _fmax_f32(v1, zero_f32)
+                            w_c = w_regs[no_i * 2 + ni]
+                            s0 = s0 + v0 * w_c
+                            s1 = s1 + v1 * w_c
+                    s0 = s0 + cute.arch.shuffle_sync_bfly(s0, offset=1)
+                    s0 = s0 + cute.arch.shuffle_sync_bfly(s0, offset=2)
+                    s1 = s1 + cute.arch.shuffle_sync_bfly(s1, offset=1)
+                    s1 = s1 + cute.arch.shuffle_sync_bfly(s1, offset=2)
+                    sc = s0 if tid_in_grp == cutlass.Int32(0) else s1
+                    is_owner = tid_in_grp < cutlass.Int32(2)
+                    b_id = b_tile_base + b_loc_01
+                elif cutlass.const_expr(self.h_pad == 4):
+                    no_i = ql // 2
+                    s0 = zero_f32
+                    s1 = zero_f32
+                    for ni in cutlass.range_constexpr(2):
+                        v0 = acc[((ni, 0, no_i), 0, 0)]
+                        v1 = acc[((ni, 1, no_i), 0, 0)]
+                        if cutlass.const_expr(self.mode == MODE_DSA):
+                            if ~scale_in_w:
+                                v0 = v0 * sm_scale
+                                v1 = v1 * sm_scale
+                            v0 = _fmax_f32(v0, zero_f32)
+                            v1 = _fmax_f32(v1, zero_f32)
+                        w_c = w_regs[no_i * 2 + ni]
+                        s0 = s0 + v0 * w_c
+                        s1 = s1 + v1 * w_c
+                    s0 = s0 + cute.arch.shuffle_sync_bfly(s0, offset=1)
+                    s1 = s1 + cute.arch.shuffle_sync_bfly(s1, offset=1)
+                    if cutlass.const_expr((ql & 1) == 0):
+                        sc = s0 if tid_in_grp == cutlass.Int32(0) else s1
+                        is_owner = tid_in_grp < cutlass.Int32(2)
+                        b_id = b_tile_base + b_loc_01
+                    else:
+                        sc = s0 if tid_in_grp == cutlass.Int32(2) else s1
+                        is_owner = tid_in_grp >= cutlass.Int32(2)
+                        b_id = b_tile_base + b_loc_23
+                elif cutlass.const_expr(self.h_pad == 2):
+                    no_i = ql // 4
+                    src_tid = ql & 3
+                    s0 = zero_f32
+                    s1 = zero_f32
+                    for ni in cutlass.range_constexpr(2):
+                        v0 = acc[((ni, 0, no_i), 0, 0)]
+                        v1 = acc[((ni, 1, no_i), 0, 0)]
+                        if cutlass.const_expr(self.mode == MODE_DSA):
+                            if ~scale_in_w:
+                                v0 = v0 * sm_scale
+                                v1 = v1 * sm_scale
+                            v0 = _fmax_f32(v0, zero_f32)
+                            v1 = _fmax_f32(v1, zero_f32)
+                        w_c = w_regs[no_i * 2 + ni]
+                        s0 = s0 + v0 * w_c
+                        s1 = s1 + v1 * w_c
+                    src_lane = group_id * cutlass.Int32(4) + cutlass.Int32(src_tid)
+                    s0 = cute.arch.shuffle_sync(s0, src_lane)
+                    s1 = cute.arch.shuffle_sync(s1, src_lane)
+                    sc = s0 if tid_in_grp == cutlass.Int32(0) else s1
+                    is_owner = tid_in_grp < cutlass.Int32(2)
+                    b_id = b_tile_base + b_loc_01
+                else:
+                    # h_pad == 1
+                    no_i = ql // 8
+                    src_tid = (ql >> 1) & 3
+                    ni = ql & 1
+                    v0 = acc[((ni, 0, no_i), 0, 0)]
+                    v1 = acc[((ni, 1, no_i), 0, 0)]
+                    if cutlass.const_expr(self.mode == MODE_DSA):
+                        if ~scale_in_w:
+                            v0 = v0 * sm_scale
+                            v1 = v1 * sm_scale
+                        v0 = _fmax_f32(v0, zero_f32)
+                        v1 = _fmax_f32(v1, zero_f32)
+                    w_c = w_regs[no_i * 2 + ni]
+                    s0 = v0 * w_c
+                    s1 = v1 * w_c
+                    src_lane = group_id * cutlass.Int32(4) + cutlass.Int32(src_tid)
+                    s0 = cute.arch.shuffle_sync(s0, src_lane)
+                    s1 = cute.arch.shuffle_sync(s1, src_lane)
+                    sc = s0 if tid_in_grp == cutlass.Int32(0) else s1
+                    is_owner = tid_in_grp < cutlass.Int32(2)
+                    b_id = b_tile_base + b_loc_01
+
+                q_scores[ql] = sc
+                qs_slot = q_state_base + cutlass.Int32(ql)
+                vb = s_q_valid[qs_slot]
+                tau_cur = s_q_tau[qs_slot]
+                tau_id_cur = s_q_tau_id[qs_slot]
+                keep_b = is_owner & (b_id < vb) & self._is_better(sc, b_id, tau_cur, tau_id_cur)
+                ballot = cute.arch.vote_ballot_sync(keep_b)
+                w_cnt = cute.arch.popc(ballot)
+                q_loffs[ql] = cute.arch.popc(ballot & cute.arch.lanemask_lt())
+                if keep_b:
+                    q_keep_mask = q_keep_mask | cutlass.Int32(1 << ql)
+                if lane == cutlass.Int32(0):
+                    s_warp_cnt[wc_base + cutlass.Int32(ql * 4) + wg_warp] = w_cnt
+
+        # ONLY ONE BARRIER PER K-TILE (double-buffered warp_counts prevents WAR race!).
         wg_bar.sync()
 
-        # 4. Descending bitonic merge on top[0..P-1] (best at 0, worst at P-1).
-        for mstage in cutlass.range_constexpr(log_p):
-            shift = log_p - 1 - mstage
-            stride = 1 << shift
-            for rep in cutlass.range_constexpr(pairs_per_thr):
-                p = cutlass.Int32(rep * THREADS_PER_WARP_GROUP) + wg_tidx
-                if cutlass.const_expr(half_p < THREADS_PER_WARP_GROUP):
-                    if p < cutlass.Int32(half_p):
-                        self._bitonic_cas_desc(s_top_sc, s_top_id, base_off, p, shift, stride)
-                else:
-                    self._bitonic_cas_desc(s_top_sc, s_top_id, base_off, p, shift, stride)
-            wg_bar.sync()
+        for ql in cutlass.range_constexpr(self.q_per_wg):
+            if cutlass.Int32(ql) < q_wg_count:
+                wc_q = wc_base + cutlass.Int32(ql * 4)
+                c0 = s_warp_cnt[wc_q + cutlass.Int32(0)]
+                c1 = s_warp_cnt[wc_q + cutlass.Int32(1)]
+                c2 = s_warp_cnt[wc_q + cutlass.Int32(2)]
+                c3 = s_warp_cnt[wc_q + cutlass.Int32(3)]
+                total_new = c0 + c1 + c2 + c3
+                if total_new > cutlass.Int32(0):
+                    w_prefix = cutlass.Int32(0)
+                    if wg_warp == cutlass.Int32(1):
+                        w_prefix = c0
+                    elif wg_warp == cutlass.Int32(2):
+                        w_prefix = c0 + c1
+                    elif wg_warp == cutlass.Int32(3):
+                        w_prefix = c0 + c1 + c2
+
+                    qs_slot = q_state_base + cutlass.Int32(ql)
+                    cur_cand = cand_cnts[ql]
+                    top_off = wg_topk_base + cutlass.Int32(ql * self.k_pad)
+                    cand_off = wg_cand_base + cutlass.Int32(ql * self.cand_cap)
+                    if cur_cand + total_new > cutlass.Int32(self.cand_cap):
+                        first_fl = s_q_flushed[qs_slot] == cutlass.Int32(0)
+                        self._flush_topk_wg(
+                            wg_tidx,
+                            wg_warp,
+                            lane,
+                            wg_bar,
+                            s_top_sc,
+                            s_top_id,
+                            s_cand_sc,
+                            s_cand_id,
+                            top_off,
+                            cand_off,
+                            cur_cand,
+                            first_fl,
+                        )
+                        cur_cand = cutlass.Int32(0)
+                        if wg_tidx == cutlass.Int32(0):
+                            s_q_tau[qs_slot] = s_top_sc[top_off + top_k - cutlass.Int32(1)]
+                            s_q_tau_id[qs_slot] = s_top_id[top_off + top_k - cutlass.Int32(1)]
+                            s_q_flushed[qs_slot] = cutlass.Int32(1)
+                        wg_bar.sync()
+
+                    if (q_keep_mask & cutlass.Int32(1 << ql)) != cutlass.Int32(0):
+                        b_loc_out = b_loc_23 if (cutlass.const_expr(self.h_pad == 4 and (ql & 1) == 1)) else b_loc_01
+                        dst = cand_off + cur_cand + w_prefix + q_loffs[ql]
+                        s_cand_sc[dst] = q_scores[ql]
+                        s_cand_id[dst] = b_tile_base + b_loc_out
+                    cand_cnts[ql] = cur_cand + total_new
 
     @cute.kernel
     def kernel(
@@ -658,18 +1302,24 @@ class Sm90BlockIndexerKernel:
         warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
         wg_idx = cute.arch.make_warp_uniform(tidx // cutlass.Int32(THREADS_PER_WARP_GROUP))
 
-        smem = utils.SmemAllocator()
+        smem = cutlass_memory.SmemAllocator()
         storage = smem.allocate(self.shared_storage)
 
         s_q = storage.q.get_tensor(q_smem_layout.outer, swizzle=q_smem_layout.inner)
         s_k = storage.k.get_tensor(k_smem_layout.outer, swizzle=k_smem_layout.inner)
         s_weights = storage.weights_smem.get_tensor(cute.make_layout((self.num_math_wgs * self.bn_q,)))
         s_warp_cnt = storage.warp_counts.get_tensor(cute.make_layout((self.num_math_wgs * 2 * self.q_per_wg * 4,)))
+        q_state_elems = self.num_math_wgs * self.q_per_wg
+        s_q_valid = storage.q_valid_blks.get_tensor(cute.make_layout((q_state_elems,)))
+        s_q_tau = storage.q_taus.get_tensor(cute.make_layout((q_state_elems,)))
+        s_q_tau_id = storage.q_tau_ids.get_tensor(cute.make_layout((q_state_elems,)))
+        s_q_flushed = storage.q_flushed.get_tensor(cute.make_layout((q_state_elems,)))
         topk_elems = self.num_math_wgs * self.q_per_wg * self.k_pad
+        cand_elems = self.num_math_wgs * self.q_per_wg * self.cand_cap
         s_top_sc = storage.top_scores.get_tensor(cute.make_layout((topk_elems,)))
         s_top_id = storage.top_ids.get_tensor(cute.make_layout((topk_elems,)))
-        s_cand_sc = storage.cand_scores.get_tensor(cute.make_layout((topk_elems,)))
-        s_cand_id = storage.cand_ids.get_tensor(cute.make_layout((topk_elems,)))
+        s_cand_sc = storage.cand_scores.get_tensor(cute.make_layout((cand_elems,)))
+        s_cand_id = storage.cand_ids.get_tensor(cute.make_layout((cand_elems,)))
 
         # Unpack CTA tile descriptor: (q_start, q_count, k_start, k_len, causal_start)
         q_cta_start = tile_table[cta_idx, cutlass.Int32(0)]
@@ -752,35 +1402,25 @@ class Sm90BlockIndexerKernel:
                     kh = k_consumer.wait_and_advance()
                     kh.release()
             else:
-                # 1. Load Q[BN_Q, D] once into swizzled SMEM for this math warpgroup.
+                # 1. Load Q[BN_Q, D] once into swizzled SMEM with 100% coalesced 16-thread-per-row loads!
                 s_q_wg = s_q[(None, None, math_wg)]
                 zero_bf16 = cutlass.BFloat16(0.0)
-                if cutlass.const_expr(self.bn_q == 128):
-                    n_row = wg_tidx
+                thr_row = wg_tidx >> cutlass.Int32(4)  # 0..7
+                thr_d = wg_tidx & cutlass.Int32(15)  # 0..15 (consecutive 16 BF16s = 32B sector!)
+                elems_d = self.head_dim // 16
+                for r_step in cutlass.range_constexpr(self.bn_q // 8):
+                    n_row = cutlass.Int32(r_step * 8) + thr_row
                     q_loc_load = n_row // cutlass.Int32(self.h_pad)
                     h_load = n_row - q_loc_load * cutlass.Int32(self.h_pad)
                     valid_q_row = (q_loc_load < q_wg_count) & (h_load < cutlass.Int32(self.num_heads))
                     q_glob_load = q_wg_start + q_loc_load
                     if valid_q_row:
-                        for di in cutlass.range(self.head_dim, unroll=8):
-                            s_q_wg[n_row, di] = q_in[q_glob_load, h_load, di]
-                    else:
-                        for di in cutlass.range(self.head_dim, unroll=8):
-                            s_q_wg[n_row, di] = zero_bf16
-                else:
-                    n_row = wg_tidx >> cutlass.Int32(1)
-                    d_half = (wg_tidx & cutlass.Int32(1)) * cutlass.Int32(self.head_dim // 2)
-                    q_loc_load = n_row // cutlass.Int32(self.h_pad)
-                    h_load = n_row - q_loc_load * cutlass.Int32(self.h_pad)
-                    valid_q_row = (q_loc_load < q_wg_count) & (h_load < cutlass.Int32(self.num_heads))
-                    q_glob_load = q_wg_start + q_loc_load
-                    if valid_q_row:
-                        for di in cutlass.range(self.head_dim // 2, unroll=8):
-                            d_idx = d_half + cutlass.Int32(di)
+                        for di in cutlass.range_constexpr(elems_d):
+                            d_idx = cutlass.Int32(di * 16) + thr_d
                             s_q_wg[n_row, d_idx] = q_in[q_glob_load, h_load, d_idx]
                     else:
-                        for di in cutlass.range(self.head_dim // 2, unroll=8):
-                            d_idx = d_half + cutlass.Int32(di)
+                        for di in cutlass.range_constexpr(elems_d):
+                            d_idx = cutlass.Int32(di * 16) + thr_d
                             s_q_wg[n_row, d_idx] = zero_bf16
 
                 scale_in_w = (cutlass.const_expr(self.mode == MODE_MSA)) | (sm_scale >= cutlass.Float32(0.0))
@@ -800,10 +1440,23 @@ class Sm90BlockIndexerKernel:
                             w_val = w_val * sm_scale
                     s_weights[w_base + wg_tidx] = w_val
 
-                # Initialize Top-K buffers in SMEM to (-inf, SENTINEL_ID).
+                # Initialize per-query streaming state in SMEM (0 extra regs for large q_per_wg!).
                 neg_inf = cutlass.Float32(_NEG_INF)
                 sent_id = cutlass.Int32(_SENTINEL_ID)
+                q_state_base = math_wg * cutlass.Int32(self.q_per_wg)
+                if wg_tidx < cutlass.Int32(self.q_per_wg):
+                    cpos = causal_cta_start + q_wg_offset + wg_tidx
+                    vb = (cpos + cutlass.Int32(1)) // block_size
+                    if vb > k_seq_len:
+                        vb = k_seq_len
+                    s_q_valid[q_state_base + wg_tidx] = vb
+                    s_q_tau[q_state_base + wg_tidx] = neg_inf
+                    s_q_tau_id[q_state_base + wg_tidx] = sent_id
+                    s_q_flushed[q_state_base + wg_tidx] = cutlass.Int32(0)
+
+                # Initialize Top-K buffers in SMEM to (-inf, SENTINEL_ID).
                 wg_topk_base = math_wg * cutlass.Int32(self.q_per_wg * self.k_pad)
+                wg_cand_base = math_wg * cutlass.Int32(self.q_per_wg * self.cand_cap)
                 elems_per_thr = (self.k_pad + THREADS_PER_WARP_GROUP - 1) // THREADS_PER_WARP_GROUP
                 for ql in cutlass.range_constexpr(self.q_per_wg):
                     q_off = wg_topk_base + cutlass.Int32(ql * self.k_pad)
@@ -828,26 +1481,11 @@ class Sm90BlockIndexerKernel:
                         col = cutlass.Int32(no * 8 + ni) + tid_in_grp * cutlass.Int32(2)
                         w_regs[no * 2 + ni] = s_weights[w_base + col]
 
-                # Per-query streaming Top-K state in registers (uniform across WG).
-                cand_cnts = cute.make_rmem_tensor(cute.make_layout((self.q_per_wg,)), cutlass.Int32)
-                taus = cute.make_rmem_tensor(cute.make_layout((self.q_per_wg,)), cutlass.Float32)
-                tau_ids = cute.make_rmem_tensor(cute.make_layout((self.q_per_wg,)), cutlass.Int32)
-                valid_blks = cute.make_rmem_tensor(cute.make_layout((self.q_per_wg,)), cutlass.Int32)
-                for ql in cutlass.range_constexpr(self.q_per_wg):
-                    cand_cnts[ql] = cutlass.Int32(0)
-                    taus[ql] = neg_inf
-                    tau_ids[ql] = sent_id
-                    cpos = causal_cta_start + q_wg_offset + cutlass.Int32(ql)
-                    vb = (cpos + cutlass.Int32(1)) // block_size
-                    if vb > k_seq_len:
-                        vb = k_seq_len
-                    valid_blks[ql] = vb
-
                 # Partition WGMMA fragments once: A = K[64, D], B = Q[BN_Q, D], C = [64 blocks, BN_Q].
                 mma_thr = kq_mma.get_slice(wg_tidx)
                 k_frag_staged = mma_thr.make_fragment_A(mma_thr.partition_A(s_k))
                 q_frag = mma_thr.make_fragment_B(mma_thr.partition_B(s_q_wg))
-                acc = mma_thr.make_fragment_C(mma_thr.partition_shape_C((self.bm_k, self.bn_q)))
+                acc0 = mma_thr.make_fragment_C(mma_thr.partition_shape_C((self.bm_k, self.bn_q)))
 
                 # Each thread holds 2 blocks along M: b0 = 16*warp + group_id, b1 = b0 + 8.
                 b0_loc = wg_warp * cutlass.Int32(16) + group_id
@@ -856,205 +1494,87 @@ class Sm90BlockIndexerKernel:
                 b_loc_01 = b0_loc if tid_in_grp == cutlass.Int32(0) else b1_loc
                 b_loc_23 = b0_loc if tid_in_grp == cutlass.Int32(2) else b1_loc
 
-                zero_f32 = cutlass.Float32(0.0)
+                cand_cnts = cute.make_rmem_tensor(cute.make_layout((self.q_per_wg,)), cutlass.Int32)
+                for ql in cutlass.range_constexpr(self.q_per_wg):
+                    cand_cnts[ql] = cutlass.Int32(0)
                 q_scores = cute.make_rmem_tensor(cute.make_layout((self.q_per_wg,)), cutlass.Float32)
-                q_keeps = cute.make_rmem_tensor(cute.make_layout((self.q_per_wg,)), cutlass.Int32)
                 q_loffs = cute.make_rmem_tensor(cute.make_layout((self.q_per_wg,)), cutlass.Int32)
 
-                # 2. Main K-block streaming loop: WGMMA(K@Q^T) -> Register Head Reduce -> 1-Barrier Top-K!
+                # 2. Main K-block streaming loop: 0-spill single-acc WGMMA(K@Q^T) -> Register Head Reduce -> 1-Barrier Top-K!
+                # Two Math WGs naturally interleave WGMMA and epilogue/Top-K on the same SM without register spilling.
                 for kt in cutlass.range(num_k_tiles, unroll=1):
                     k_handle = k_consumer.wait_and_advance()
-                    k_frag = k_frag_staged[(None, None, None, k_handle.index)]
-
+                    k_frag_s = k_frag_staged[(None, None, None, k_handle.index)]
                     warpgroup.fence()
                     for k_blk in cutlass.range_constexpr(cute.size(q_frag, mode=[2])):
                         kq_mma.set(warpgroup.Field.ACCUMULATE, k_blk != 0)
-                        cute.gemm(kq_mma, acc, k_frag[None, None, k_blk], q_frag[None, None, k_blk], acc)
+                        cute.gemm(kq_mma, acc0, k_frag_s[None, None, k_blk], q_frag[None, None, k_blk], acc0)
                     warpgroup.commit_group()
                     warpgroup.wait_group(0)
                     k_handle.release()
-
-                    b_tile_base = kt * cutlass.Int32(self.bm_k)
-                    parity = kt & cutlass.Int32(1)
-                    wc_base = (math_wg * cutlass.Int32(2) + parity) * cutlass.Int32(self.q_per_wg * 4)
-
-                    # Pure-register head reduction + warp ballot (ZERO s_reduce SMEM, 2-4 shuffles total!).
-                    for ql in cutlass.range_constexpr(self.q_per_wg):
-                        if cutlass.Int32(ql) < q_wg_count:
-                            if cutlass.const_expr(self.h_pad >= 8):
-                                no_per_q = self.h_pad // 8
-                                no_start = ql * no_per_q
-                                s0 = zero_f32
-                                s1 = zero_f32
-                                for r in cutlass.range_constexpr(no_per_q):
-                                    no_i = no_start + r
-                                    for ni in cutlass.range_constexpr(2):
-                                        v0 = acc[((ni, 0, no_i), 0, 0)]
-                                        v1 = acc[((ni, 1, no_i), 0, 0)]
-                                        if cutlass.const_expr(self.mode == MODE_DSA):
-                                            if ~scale_in_w:
-                                                v0 = v0 * sm_scale
-                                                v1 = v1 * sm_scale
-                                            v0 = _fmax_f32(v0, zero_f32)
-                                            v1 = _fmax_f32(v1, zero_f32)
-                                        w_c = w_regs[no_i * 2 + ni]
-                                        s0 = s0 + v0 * w_c
-                                        s1 = s1 + v1 * w_c
-                                s0 = s0 + cute.arch.shuffle_sync_bfly(s0, offset=1)
-                                s0 = s0 + cute.arch.shuffle_sync_bfly(s0, offset=2)
-                                s1 = s1 + cute.arch.shuffle_sync_bfly(s1, offset=1)
-                                s1 = s1 + cute.arch.shuffle_sync_bfly(s1, offset=2)
-                                sc = s0 if tid_in_grp == cutlass.Int32(0) else s1
-                                is_owner = tid_in_grp < cutlass.Int32(2)
-                                b_id = b_tile_base + b_loc_01
-                            elif cutlass.const_expr(self.h_pad == 4):
-                                no_i = ql // 2
-                                s0 = zero_f32
-                                s1 = zero_f32
-                                for ni in cutlass.range_constexpr(2):
-                                    v0 = acc[((ni, 0, no_i), 0, 0)]
-                                    v1 = acc[((ni, 1, no_i), 0, 0)]
-                                    if cutlass.const_expr(self.mode == MODE_DSA):
-                                        if ~scale_in_w:
-                                            v0 = v0 * sm_scale
-                                            v1 = v1 * sm_scale
-                                        v0 = _fmax_f32(v0, zero_f32)
-                                        v1 = _fmax_f32(v1, zero_f32)
-                                    w_c = w_regs[no_i * 2 + ni]
-                                    s0 = s0 + v0 * w_c
-                                    s1 = s1 + v1 * w_c
-                                s0 = s0 + cute.arch.shuffle_sync_bfly(s0, offset=1)
-                                s1 = s1 + cute.arch.shuffle_sync_bfly(s1, offset=1)
-                                if cutlass.const_expr((ql & 1) == 0):
-                                    sc = s0 if tid_in_grp == cutlass.Int32(0) else s1
-                                    is_owner = tid_in_grp < cutlass.Int32(2)
-                                    b_id = b_tile_base + b_loc_01
-                                else:
-                                    sc = s0 if tid_in_grp == cutlass.Int32(2) else s1
-                                    is_owner = tid_in_grp >= cutlass.Int32(2)
-                                    b_id = b_tile_base + b_loc_23
-                            elif cutlass.const_expr(self.h_pad == 2):
-                                no_i = ql // 4
-                                src_tid = ql & 3
-                                s0 = zero_f32
-                                s1 = zero_f32
-                                for ni in cutlass.range_constexpr(2):
-                                    v0 = acc[((ni, 0, no_i), 0, 0)]
-                                    v1 = acc[((ni, 1, no_i), 0, 0)]
-                                    if cutlass.const_expr(self.mode == MODE_DSA):
-                                        if ~scale_in_w:
-                                            v0 = v0 * sm_scale
-                                            v1 = v1 * sm_scale
-                                        v0 = _fmax_f32(v0, zero_f32)
-                                        v1 = _fmax_f32(v1, zero_f32)
-                                    w_c = w_regs[no_i * 2 + ni]
-                                    s0 = s0 + v0 * w_c
-                                    s1 = s1 + v1 * w_c
-                                src_lane = group_id * cutlass.Int32(4) + cutlass.Int32(src_tid)
-                                s0 = cute.arch.shuffle_sync(s0, src_lane)
-                                s1 = cute.arch.shuffle_sync(s1, src_lane)
-                                sc = s0 if tid_in_grp == cutlass.Int32(0) else s1
-                                is_owner = tid_in_grp < cutlass.Int32(2)
-                                b_id = b_tile_base + b_loc_01
-                            else:
-                                # h_pad == 1
-                                no_i = ql // 8
-                                src_tid = (ql >> 1) & 3
-                                ni = ql & 1
-                                v0 = acc[((ni, 0, no_i), 0, 0)]
-                                v1 = acc[((ni, 1, no_i), 0, 0)]
-                                if cutlass.const_expr(self.mode == MODE_DSA):
-                                    if ~scale_in_w:
-                                        v0 = v0 * sm_scale
-                                        v1 = v1 * sm_scale
-                                    v0 = _fmax_f32(v0, zero_f32)
-                                    v1 = _fmax_f32(v1, zero_f32)
-                                w_c = w_regs[no_i * 2 + ni]
-                                s0 = v0 * w_c
-                                s1 = v1 * w_c
-                                src_lane = group_id * cutlass.Int32(4) + cutlass.Int32(src_tid)
-                                s0 = cute.arch.shuffle_sync(s0, src_lane)
-                                s1 = cute.arch.shuffle_sync(s1, src_lane)
-                                sc = s0 if tid_in_grp == cutlass.Int32(0) else s1
-                                is_owner = tid_in_grp < cutlass.Int32(2)
-                                b_id = b_tile_base + b_loc_01
-
-                            q_scores[ql] = sc
-                            vb = valid_blks[ql]
-                            keep_b = is_owner & (b_id < vb) & self._is_better(sc, b_id, taus[ql], tau_ids[ql])
-                            ballot = cute.arch.vote_ballot_sync(keep_b)
-                            w_cnt = cute.arch.popc(ballot)
-                            q_loffs[ql] = cute.arch.popc(ballot & cute.arch.lanemask_lt())
-                            q_keeps[ql] = cutlass.Int32(1) if keep_b else cutlass.Int32(0)
-                            if lane == cutlass.Int32(0):
-                                s_warp_cnt[wc_base + cutlass.Int32(ql * 4) + wg_warp] = w_cnt
-
-                    # ONLY ONE BARRIER PER K-TILE (double-buffered warp_counts prevents WAR race!).
-                    wg_bar.sync()
-
-                    for ql in cutlass.range_constexpr(self.q_per_wg):
-                        if cutlass.Int32(ql) < q_wg_count:
-                            wc_q = wc_base + cutlass.Int32(ql * 4)
-                            c0 = s_warp_cnt[wc_q + cutlass.Int32(0)]
-                            c1 = s_warp_cnt[wc_q + cutlass.Int32(1)]
-                            c2 = s_warp_cnt[wc_q + cutlass.Int32(2)]
-                            c3 = s_warp_cnt[wc_q + cutlass.Int32(3)]
-                            total_new = c0 + c1 + c2 + c3
-                            if total_new > cutlass.Int32(0):
-                                w_prefix = cutlass.Int32(0)
-                                if wg_warp == cutlass.Int32(1):
-                                    w_prefix = c0
-                                elif wg_warp == cutlass.Int32(2):
-                                    w_prefix = c0 + c1
-                                elif wg_warp == cutlass.Int32(3):
-                                    w_prefix = c0 + c1 + c2
-
-                                cur_cand = cand_cnts[ql]
-                                q_off = wg_topk_base + cutlass.Int32(ql * self.k_pad)
-                                if cur_cand + total_new > cutlass.Int32(self.k_pad):
-                                    self._flush_topk_wg(
-                                        wg_tidx,
-                                        wg_bar,
-                                        s_top_sc,
-                                        s_top_id,
-                                        s_cand_sc,
-                                        s_cand_id,
-                                        q_off,
-                                        cur_cand,
-                                    )
-                                    cur_cand = cutlass.Int32(0)
-                                    taus[ql] = s_top_sc[q_off + top_k - cutlass.Int32(1)]
-                                    tau_ids[ql] = s_top_id[q_off + top_k - cutlass.Int32(1)]
-
-                                if q_keeps[ql] != cutlass.Int32(0):
-                                    b_loc_out = b_loc_23 if (cutlass.const_expr(self.h_pad == 4 and (ql & 1) == 1)) else b_loc_01
-                                    dst = q_off + cur_cand + w_prefix + q_loffs[ql]
-                                    s_cand_sc[dst] = q_scores[ql]
-                                    s_cand_id[dst] = b_tile_base + b_loc_out
-                                cand_cnts[ql] = cur_cand + total_new
+                    self._consume_tile_acc(
+                        acc0,
+                        kt,
+                        math_wg,
+                        wg_tidx,
+                        wg_warp,
+                        lane,
+                        group_id,
+                        tid_in_grp,
+                        b_loc_01,
+                        b_loc_23,
+                        q_wg_count,
+                        wg_topk_base,
+                        wg_cand_base,
+                        q_state_base,
+                        top_k,
+                        sm_scale,
+                        scale_in_w,
+                        wg_bar,
+                        w_regs,
+                        cand_cnts,
+                        q_scores,
+                        q_loffs,
+                        s_warp_cnt,
+                        s_q_valid,
+                        s_q_tau,
+                        s_q_tau_id,
+                        s_q_flushed,
+                        s_top_sc,
+                        s_top_id,
+                        s_cand_sc,
+                        s_cand_id,
+                    )
 
                 # 3. Final flush and store Top-K outputs to global memory.
                 for ql in cutlass.range_constexpr(self.q_per_wg):
                     if cutlass.Int32(ql) < q_wg_count:
-                        q_off = wg_topk_base + cutlass.Int32(ql * self.k_pad)
+                        qs_slot = q_state_base + cutlass.Int32(ql)
+                        top_off = wg_topk_base + cutlass.Int32(ql * self.k_pad)
+                        cand_off = wg_cand_base + cutlass.Int32(ql * self.cand_cap)
                         cur_cand = cand_cnts[ql]
                         if cur_cand > cutlass.Int32(0):
+                            first_fl = s_q_flushed[qs_slot] == cutlass.Int32(0)
                             self._flush_topk_wg(
                                 wg_tidx,
+                                wg_warp,
+                                lane,
                                 wg_bar,
                                 s_top_sc,
                                 s_top_id,
                                 s_cand_sc,
                                 s_cand_id,
-                                q_off,
+                                top_off,
+                                cand_off,
                                 cur_cand,
+                                first_fl,
                             )
                         q_glob = q_wg_start + cutlass.Int32(ql)
                         for step in cutlass.range_constexpr(elems_per_thr):
                             idx = cutlass.Int32(step * THREADS_PER_WARP_GROUP) + wg_tidx
                             if idx < top_k:
-                                raw_id = s_top_id[q_off + idx]
-                                raw_sc = s_top_sc[q_off + idx]
+                                raw_id = s_top_id[top_off + idx]
+                                raw_sc = s_top_sc[top_off + idx]
                                 if raw_id == sent_id:
                                     out_ids[q_glob, idx] = cutlass.Int32(-1)
                                     out_scores[q_glob, idx] = neg_inf
@@ -1090,8 +1610,8 @@ def _get_compiled_indexer(
     has_weights: bool,
     weights_is_bf16: bool,
 ):
-    h_pad, k_pad, bn_q, q_per_wg, num_math_wgs, k_stages = _select_schedule_config(num_heads, head_dim, top_k)
-    key = (num_heads, head_dim, h_pad, k_pad, bn_q, q_per_wg, num_math_wgs, mode, has_weights, weights_is_bf16)
+    h_pad, k_pad, cand_cap, bn_q, q_per_wg, num_math_wgs, k_stages = _select_schedule_config(num_heads, head_dim, top_k)
+    key = (num_heads, head_dim, h_pad, k_pad, cand_cap, bn_q, q_per_wg, num_math_wgs, k_stages, mode, has_weights, weights_is_bf16)
     compiled = _compiled_indexer_cache.get(key)
     if compiled is not None:
         return compiled, q_per_wg * num_math_wgs
@@ -1101,6 +1621,7 @@ def _get_compiled_indexer(
         head_dim=head_dim,
         h_pad=h_pad,
         k_pad=k_pad,
+        cand_cap=cand_cap,
         bn_q=bn_q,
         q_per_wg=q_per_wg,
         num_math_wgs=num_math_wgs,
@@ -1228,7 +1749,12 @@ def sm90_block_indexer(
         if mode_id == MODE_DSA:
             raise ValueError("weights is required for DSA/CSA/QSA scoring mode")
         weights_is_bf16 = False
-        w_arg = torch.empty((1, H), dtype=torch.float32, device=qi.device)
+        dev_idx = qi.device.index if qi.device.index is not None else torch.cuda.current_device()
+        w_key = (dev_idx, H)
+        w_arg = _dummy_weights_cache.get(w_key)
+        if w_arg is None:
+            w_arg = torch.empty((1, H), dtype=torch.float32, device=qi.device)
+            _dummy_weights_cache[w_key] = w_arg
     else:
         if weights.device != qi.device or not weights.is_contiguous():
             raise ValueError("weights must be contiguous on the same CUDA device as qi")
