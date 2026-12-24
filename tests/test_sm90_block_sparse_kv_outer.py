@@ -196,3 +196,171 @@ def test_kv_outer_empty_causal_rows_noncausal_and_index_cache_cuda_graph():
         causal=False,
     )
     _assert_attn_close(g_out, g_lse, ref_out, ref_lse)
+
+
+@pytest.mark.parametrize("block_size", [16, 64])
+def test_e2e_zero_sync_gpu_schedule_and_cuda_graph_prefill(block_size: int):
+    """End-to-end Stage A -> SM90 GPU schedule builder -> Split-KV Prefill: 0 D2H sync & CUDA Graph safe."""
+    from cula.ops.hybrid.sm90 import (
+        BlockIndexerWorkspace,
+        SplitKvPrefillPlan,
+        SplitKvPrefillScheduleWorkspace,
+        build_split_kv_prefill_schedule,
+    )
+
+    device = _require_sm90()
+    torch.manual_seed(1234 + block_size)
+    cu_q = (0, 96, 230)
+    cu_k_tok = (0, 512, 1280)
+    cu_k_blk = tuple(x // block_size for x in cu_k_tok)
+    offsets = (0, 128)
+    top_k = 12
+    H_q, H_kv, D = 16, 4, 128
+
+    idx_plan = BlockIndexerPlan.from_cu_seqlens(cu_q, cu_k_blk, top_k=top_k, block_size=block_size, q_causal_offsets=offsets)
+    idx_ws = BlockIndexerWorkspace.from_plan(idx_plan, device)
+    s_plan = SplitKvPrefillPlan.from_cu_seqlens(
+        cu_q, cu_k_tok, block_size=block_size, top_k=top_k, q_causal_offsets=offsets, causal=True
+    )
+    s_ws = SplitKvPrefillScheduleWorkspace.from_plan(s_plan, device)
+    a_ws = KvOuterWorkspace.allocate(max_splits=1, total_queries=cu_q[-1], num_q_heads=H_q, head_dim=D, device=device)
+
+    qi = torch.randn(cu_q[-1], 4, D, dtype=torch.bfloat16, device=device)
+    kbar = torch.randn(cu_k_blk[-1], 1, D, dtype=torch.bfloat16, device=device)
+    q = torch.randn(cu_q[-1], H_q, D, dtype=torch.bfloat16, device=device)
+    k = torch.randn(cu_k_tok[-1], H_kv, D, dtype=torch.bfloat16, device=device)
+    v = torch.randn(cu_k_tok[-1], H_kv, D, dtype=torch.bfloat16, device=device)
+
+    # Warmup outside sync check / graph capture
+    idx0 = sm90_msa_select(qi, kbar, plan=idx_plan, workspace=idx_ws)
+    sm90_kv_outer_sparse_attn(q, k, v, idx0, num_splits=1, schedule_workspace=s_ws, workspace=a_ws, return_lse=True)
+    torch.cuda.synchronize()
+
+    # Zero-D2H sync check with fresh tensors on the ENTIRE Stage A -> GPU Sched -> Stage B chain
+    qi_f = torch.randn_like(qi)
+    q_f = torch.randn_like(q)
+    torch.cuda.set_sync_debug_mode("error")
+    try:
+        idx_f = sm90_msa_select(qi_f, kbar, plan=idx_plan, workspace=idx_ws)
+        sched_f = build_split_kv_prefill_schedule(
+            idx_f.block_ids,
+            cu_seqlens_q=cu_q,
+            cu_seqlens_k=cu_k_tok,
+            block_size=block_size,
+            q_causal_offsets=offsets,
+            causal=True,
+            schedule_workspace=s_ws,
+        )
+        sm90_kv_outer_sparse_attn(q_f, k, v, idx_f, schedule=sched_f, num_splits=1, workspace=a_ws, return_lse=True)
+    finally:
+        torch.cuda.set_sync_debug_mode("default")
+    torch.cuda.synchronize()
+
+    # Full E2E CUDA Graph capture (Indexer + GPU Schedule Builder + Split-KV Prefill!)
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        g_idx = sm90_msa_select(qi, kbar, plan=idx_plan, workspace=idx_ws)
+        g_out, g_lse = sm90_kv_outer_sparse_attn(
+            q, k, v, g_idx, num_splits=1, schedule_workspace=s_ws, workspace=a_ws, return_lse=True
+        )
+
+    qi_new = torch.randn_like(qi)
+    q_new = torch.randn_like(q)
+    qi.copy_(qi_new)
+    q.copy_(q_new)
+    g.replay()
+    torch.cuda.synchronize()
+
+    ref_out, ref_lse = reference_block_sparse_attn(
+        q_new,
+        k,
+        v,
+        idx_ws.block_ids,
+        cu_seqlens_q=cu_q,
+        cu_seqlens_k=cu_k_tok,
+        block_size=block_size,
+        q_causal_offsets=offsets,
+        causal=True,
+    )
+    _assert_attn_close(g_out, g_lse, ref_out, ref_lse)
+
+
+@pytest.mark.parametrize("block_size", [16, 64])
+def test_autoregressive_decode_workspace_offset_refresh_and_large_batch_direct_out(block_size: int):
+    """Verify KvOuterWorkspace refreshes decode_meta across autoregressive steps & large-batch direct_output."""
+    device = _require_sm90()
+    torch.manual_seed(2027 + block_size)
+    H_q, H_kv, D = 16, 4, 128
+
+    # 1. Autoregressive step t -> t+1 reusing the SAME KvOuterWorkspace with changing q_causal_offsets
+    cu_q = (0, 1, 2)
+    cu_k = (0, 512, 1024)
+    q = torch.randn(2, H_q, D, dtype=torch.bfloat16, device=device)
+    k = torch.randn(1024, H_kv, D, dtype=torch.bfloat16, device=device)
+    v = torch.randn(1024, H_kv, D, dtype=torch.bfloat16, device=device)
+    # Choose blocks that straddle the moving causal boundary
+    bids = torch.tensor([[0, 1, 2, 3], [0, 1, 2, 3]], dtype=torch.int32, device=device)
+    ws = KvOuterWorkspace.allocate(max_splits=4, total_queries=2, num_q_heads=H_q, head_dim=D, device=device)
+
+    for step_off in ((block_size - 1, block_size + 5), (2 * block_size + 3, 3 * block_size - 1)):
+        out, lse = sm90_kv_outer_sparse_attn(
+            q, k, v, bids, cu_seqlens_q=cu_q, cu_seqlens_k=cu_k, block_size=block_size, q_causal_offsets=step_off,
+            num_splits=2, workspace=ws, return_lse=True,
+        )
+        ref_out, ref_lse = reference_block_sparse_attn(
+            q, k, v, bids, cu_seqlens_q=cu_q, cu_seqlens_k=cu_k, block_size=block_size, q_causal_offsets=step_off, causal=True
+        )
+        _assert_attn_close(out, lse, ref_out, ref_lse)
+
+    # 2. Large-batch Decode (B=96 > 64) auto-dispatches to Decode fast-path with eff_splits==1 (direct_output=True!)
+    batch = 96
+    seq_k = 256
+    cu_qb = tuple(range(batch + 1))
+    cu_kb = tuple(i * seq_k for i in range(batch + 1))
+    off_b = tuple(seq_k - 1 for _ in range(batch))
+    qb = torch.randn(batch, H_q, D, dtype=torch.bfloat16, device=device)
+    kb = torch.randn(batch * seq_k, H_kv, D, dtype=torch.bfloat16, device=device)
+    vb = torch.randn(batch * seq_k, H_kv, D, dtype=torch.bfloat16, device=device)
+    n_blk = seq_k // block_size
+    # Unique block IDs per row (plus a few -1 empty slots on row 0 to verify zero-NaN direct_output epilogue)
+    bids_b = torch.arange(min(4, n_blk), dtype=torch.int32, device=device).unsqueeze(0).expand(batch, -1).contiguous()
+    bids_b[0].fill_(-1)
+    out_b, lse_b = sm90_kv_outer_sparse_attn(
+        qb, kb, vb, bids_b, cu_seqlens_q=cu_qb, cu_seqlens_k=cu_kb, block_size=block_size,
+        q_causal_offsets=off_b, return_lse=True,
+    )
+    assert torch.all(out_b[0] == 0)
+    assert torch.all(torch.isneginf(lse_b[0]))
+    ref_b, ref_lb = reference_block_sparse_attn(
+        qb, kb, vb, bids_b, cu_seqlens_q=cu_qb, cu_seqlens_k=cu_kb, block_size=block_size, q_causal_offsets=off_b, causal=True
+    )
+    _assert_attn_close(out_b, lse_b, ref_b, ref_lb)
+
+
+@pytest.mark.parametrize("H_q,H_kv", [(12, 4), (24, 4)])
+def test_non_pow2_gqa_and_duplicate_future_blocks_hardening(H_q: int, H_kv: int):
+    """Verify odd/non-pow2 GQA groups (3, 6), future-block causal filtering, and duplicate block_id dedup."""
+    device = _require_sm90()
+    torch.manual_seed(404 + H_q)
+    D = 128
+    cu_q = (0, 5, 140)
+    cu_k = (0, 64, 576)  # seq 0 has 64 keys, seq 1 has 512 keys
+    q = torch.randn(140, H_q, D, dtype=torch.bfloat16, device=device)
+    k = torch.randn(576, H_kv, D, dtype=torch.bfloat16, device=device)
+    v = torch.randn(576, H_kv, D, dtype=torch.bfloat16, device=device)
+    # Intentionally include duplicates (0, 0), future blocks (7 for early rows), and all-empty rows (seq 0)
+    bids = torch.tensor([0, 0, 1, 2, 7, -1], dtype=torch.int32, device=device).unsqueeze(0).expand(140, -1).contiguous()
+    bids[:5].fill_(-1)
+
+    for bsz in (16, 64):
+        out, lse = sm90_kv_outer_sparse_attn(
+            q, k, v, bids, cu_seqlens_q=cu_q, cu_seqlens_k=cu_k, block_size=bsz,
+            causal=True, num_splits=1, return_lse=True,
+        )
+        assert torch.all(out[:5] == 0)
+        assert torch.all(torch.isneginf(lse[:5]))
+        ref_out, ref_lse = reference_block_sparse_attn(
+            q, k, v, bids, cu_seqlens_q=cu_q, cu_seqlens_k=cu_k, block_size=bsz, causal=True
+        )
+        _assert_attn_close(out, lse, ref_out, ref_lse)
+

@@ -287,3 +287,126 @@ def test_dsa_workspace_sm90_backend_routing():
     assert ws_auto.backend == "sm90"
     assert ws_auto.candidates.numel() == 0
 
+
+@pytest.mark.parametrize("H", [3, 12, 24, 48])
+def test_non_pow2_heads_and_negative_sm_scale(H: int):
+    device = _require_sm90()
+    torch.manual_seed(700 + H)
+    # Mix empty-causal sequence (T_q=1, block_size=4 -> 0 valid blocks), T_q=1 decode, and packed varlen
+    cu_q = (0, 1, 2, 19)
+    cu_k = (0, 1, 80, 150)
+    offsets = (0, 316, 40)
+    plan = BlockIndexerPlan.from_cu_seqlens(cu_q, cu_k, top_k=24, block_size=4, q_causal_offsets=offsets)
+    qi = torch.randn(plan.total_queries, H, 128, dtype=torch.bfloat16, device=device)
+    kbar = torch.randn(plan.total_blocks, 1, 128, dtype=torch.bfloat16, device=device)
+    weights = torch.randn(plan.total_queries, H, dtype=torch.bfloat16, device=device)
+
+    # Negative sm_scale exercises the non-folded ReLU(sm_scale * dot) path
+    res = sm90_block_indexer(qi, kbar, weights, plan=plan, sm_scale=-0.125, mode="dsa")
+    ref_ids, ref_sc = reference_block_indexer(qi, kbar, weights, plan=plan, sm_scale=-0.125, mode="dsa")
+    _assert_topk_match(res.block_ids, res.scores, ref_ids, ref_sc)
+    assert torch.all(res.block_ids[0] == -1)
+    assert torch.all(torch.isneginf(res.scores[0]))
+
+
+def test_many_packed_documents_and_zero_d2h_sync():
+    device = _require_sm90()
+    torch.manual_seed(808)
+    # 128 packed variable-length documents (mix of tiny & medium) with large causal offsets
+    doc_lens = [4 if i % 5 == 0 else (16 if i % 3 == 0 else 32) for i in range(128)]
+    cu_q = [0]
+    cu_k = [0]
+    offsets = []
+    for i, qlen in enumerate(doc_lens):
+        off = 0 if i % 7 == 0 else 64 * (1 + (i % 4))
+        cu_q.append(cu_q[-1] + qlen)
+        cu_k.append(cu_k[-1] + (off + qlen) // 4 + 4)
+        offsets.append(off)
+    plan = BlockIndexerPlan.from_cu_seqlens(cu_q, cu_k, top_k=32, block_size=4, q_causal_offsets=offsets)
+    ws = BlockIndexerWorkspace.from_plan(plan, device)
+    qi0 = torch.randn(plan.total_queries, 16, 128, dtype=torch.bfloat16, device=device)
+    k0 = torch.randn(plan.total_blocks, 1, 128, dtype=torch.bfloat16, device=device)
+    w0 = torch.randn(plan.total_queries, 16, dtype=torch.bfloat16, device=device)
+
+    # Warmup (compiles + prepares tile table)
+    sm90_block_indexer(qi0, k0, w0, plan=plan, workspace=ws, mode="dsa")
+    sm90_block_indexer(qi0, k0, None, plan=plan, workspace=ws, mode="msa")
+    torch.cuda.synchronize()
+
+    # Fresh input objects must run with ZERO D2H synchronization
+    qi1 = torch.randn_like(qi0)
+    k1 = torch.randn_like(k0)
+    w1 = torch.randn_like(w0)
+    torch.cuda.set_sync_debug_mode("error")
+    try:
+        res_dsa = sm90_block_indexer(qi1, k1, w1, plan=plan, workspace=ws, mode="dsa")
+        res_msa = sm90_block_indexer(qi1, k1, None, plan=plan, workspace=ws, mode="msa")
+    finally:
+        torch.cuda.set_sync_debug_mode("default")
+    torch.cuda.synchronize()
+
+    ref_ids, ref_sc = reference_block_indexer(qi1, k1, None, plan=plan, mode="msa")
+    _assert_topk_match(res_msa.block_ids, res_msa.scores, ref_ids, ref_sc)
+    assert res_dsa.block_ids.shape == (plan.total_queries, 32)
+
+
+def test_indexer_input_validation_errors():
+    device = _require_sm90()
+    plan = BlockIndexerPlan.from_cu_seqlens((0, 8), (0, 8), top_k=4, block_size=4)
+    qi = torch.randn(8, 4, 128, dtype=torch.bfloat16, device=device)
+    kbar = torch.randn(8, 1, 128, dtype=torch.bfloat16, device=device)
+    w = torch.randn(8, 4, dtype=torch.float32, device=device)
+
+    with pytest.raises(TypeError):
+        sm90_block_indexer(qi.float(), kbar, w, plan=plan)
+    with pytest.raises(ValueError):
+        sm90_block_indexer(qi.transpose(0, 1).transpose(0, 1)[::1].as_strided((8, 4, 128), (128, 1024, 1)), kbar, w, plan=plan)
+    with pytest.raises(ValueError):
+        sm90_block_indexer(qi, kbar, None, plan=plan, mode="dsa")
+    with pytest.raises(ValueError):
+        BlockIndexerPlan.from_cu_seqlens((0, 8), (0, 8), top_k=4096, block_size=4)
+
+
+def test_csa_cp_workspace_sm90_backend_single_rank():
+    device = _require_sm90()
+    import os
+    import socket
+    import torch.distributed as dist
+
+    from cula.hybrid.csa_cp import CsaCPSelectionPlan, CsaCPSelectionWorkspace, cudnn_csa_select_cp
+
+    created_pg = False
+    if not dist.is_initialized():
+        sock = socket.socket()
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+        sock.close()
+        os.environ["MASTER_ADDR"] = "127.0.0.1"
+        os.environ["MASTER_PORT"] = str(port)
+        dist.init_process_group(backend="gloo", rank=0, world_size=1)
+        created_pg = True
+
+    try:
+        torch.manual_seed(919)
+        global_cu = (0, 64, 192)
+        cp_plan = CsaCPSelectionPlan.from_cu_seqlens(
+            global_cu, rank=0, world_size=1, top_k=16, policy="contiguous"
+        )
+        ws_cp = CsaCPSelectionWorkspace.from_plan(cp_plan, device, selection_backend="sm90")
+        assert ws_cp.selection is not None
+        assert ws_cp.selection.backend == "sm90"
+        assert ws_cp.selection.candidates.numel() == 0
+
+        qi = torch.randn(192, 16, 128, dtype=torch.bfloat16, device=device)
+        kbar = torch.randn(192 // 4, 1, 128, dtype=torch.bfloat16, device=device)
+        weights = torch.randn(192, 16, dtype=torch.float32, device=device)
+        out = cudnn_csa_select_cp(qi, kbar, weights, workspace=ws_cp, sm_scale=0.125, deterministic=True)
+        ref_ids, ref_sc = reference_block_indexer(
+            qi, kbar, weights, plan=cp_plan.selection, sm_scale=0.125, mode="dsa"
+        )
+        _assert_topk_match(out.block_ids, out.scores, ref_ids, ref_sc)
+    finally:
+        if created_pg and dist.is_initialized():
+            dist.destroy_process_group()
+
+

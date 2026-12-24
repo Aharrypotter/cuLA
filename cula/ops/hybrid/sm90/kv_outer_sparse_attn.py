@@ -45,8 +45,9 @@ import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
 import cutlass.cute.nvgpu.warpgroup as warpgroup
+import cutlass.memory as cutlass_memory
 import cutlass.pipeline as pipeline
-import cutlass.utils as utils
+import cutlass.tensor_utils as tensor_utils
 import cutlass.utils.hopper_helpers as sm90_utils
 import torch
 from cutlass.cute.nvgpu import cpasync
@@ -76,8 +77,9 @@ _NEG_INF = float("-inf")
 _supported_cutlass_dsl_versions = SpecifierSet(SUPPORTED_CUTLASS_DSL_SPECIFIER)
 _compiled_phase1_cache: dict[tuple[int, int, int, int, bool], object] = {}
 _compiled_split_kv_prefill_cache: dict[tuple[int, int, int, bool, bool], object] = {}
-_compiled_decode_tma_cache: dict[tuple[int, int, bool], object] = {}
-_compiled_decode_gather_cache: dict[tuple[int, int, int, bool], object] = {}
+_compiled_build_sched_cache: dict[tuple[int, int, bool], object] = {}
+_compiled_decode_tma_cache: dict[tuple[int, int, bool, bool], object] = {}
+_compiled_decode_gather_cache: dict[tuple[int, int, int, bool, bool], object] = {}
 _compiled_phase2_cache: dict[tuple[int, bool], object] = {}
 
 
@@ -374,6 +376,7 @@ class KvOuterWorkspace:
     out: torch.Tensor  # [T_q, H_q, D] bf16
     lse: torch.Tensor  # [T_q, H_q] fp32
     _decode_meta: torch.Tensor | None = None
+    _decode_meta_key: tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...]] | None = None
 
     @classmethod
     def allocate(
@@ -397,6 +400,7 @@ class KvOuterWorkspace:
             out=torch.empty((total_queries, num_q_heads, head_dim), dtype=torch.bfloat16, device=dev),
             lse=torch.empty((total_queries, num_q_heads), dtype=torch.float32, device=dev),
             _decode_meta=None,
+            _decode_meta_key=None,
         )
 
     def prepare_decode_meta(
@@ -407,6 +411,9 @@ class KvOuterWorkspace:
     ) -> torch.Tensor:
         """Pre-materialize ``[T_q, 3]`` decode metadata on device (CUDA Graph safe)."""
 
+        key = (tuple(cu_seqlens_q), tuple(cu_seqlens_k), tuple(q_causal_offsets))
+        if self._decode_meta is not None and self._decode_meta_key == key:
+            return self._decode_meta
         rows: list[tuple[int, int, int]] = []
         for seq in range(len(cu_seqlens_q) - 1):
             qs, qe = cu_seqlens_q[seq], cu_seqlens_q[seq + 1]
@@ -416,12 +423,18 @@ class KvOuterWorkspace:
             for r in range(qe - qs):
                 rows.append((ks, k_len, off + r))
         self._decode_meta = torch.tensor(rows, dtype=torch.int32, device=self.device).contiguous()
+        self._decode_meta_key = key
         return self._decode_meta
 
 
 @dataclass(frozen=True, slots=True)
 class SplitKvPrefillSchedule:
-    """Device-resident Q-tile -> hitting KV-tiles CSR schedule for in-register Split-KV Prefill."""
+    """Device-resident Q-tile -> hitting KV-tiles CSR schedule for in-register Split-KV Prefill.
+
+    When ``block_size == 64``, ``edge_masks`` uses a compact ``[cap_edges, 2]`` int32
+    representation (64-bit per-edge query bitmask, 32x smaller than ``[cap_edges, 64]``).
+    For ``block_size in {4, 8, 16, 32}``, ``edge_masks`` has shape ``[cap_edges, 64]`` int32.
+    """
 
     block_size: int
     total_queries: int
@@ -430,10 +443,371 @@ class SplitKvPrefillSchedule:
     num_edges: int
     # [num_q_tiles, 5] int32: (q_tok_start, q_tok_len, q_causal_start, edge_start, edge_end)
     q_tile_meta: torch.Tensor
-    # [num_edges, 3] int32: (k_tok_start, k_tok_len, k_local_tok_start)
+    # [cap_edges, 3] int32: (k_tok_start, k_tok_len, k_local_tok_start)
     edge_kv_meta: torch.Tensor
-    # [num_edges, 64] int32: per-query sub-block bitmask
+    # [cap_edges, 2] int32 (block_size==64) or [cap_edges, 64] int32 (block_size<64)
     edge_masks: torch.Tensor
+
+
+@dataclass(frozen=True, slots=True)
+class SplitKvPrefillPlan:
+    """Host-prepared static Q-tile geometry for zero-D2H-sync GPU schedule construction."""
+
+    block_size: int
+    total_queries: int
+    total_keys: int
+    num_q_tiles: int
+    max_seq_kv_tiles: int
+    max_edges_per_topk_cap: int
+    # Host rows: (q_tok_start, q_tok_len, q_causal_start, k_seq_start, k_seq_len)
+    q_tile_static_rows: tuple[tuple[int, int, int, int, int], ...]
+
+    @classmethod
+    def from_cu_seqlens(
+        cls,
+        cu_seqlens_q: torch.Tensor | Sequence[int],
+        cu_seqlens_k: torch.Tensor | Sequence[int],
+        *,
+        block_size: int,
+        top_k: int,
+        q_causal_offsets: torch.Tensor | Sequence[int] | None = None,
+        causal: bool = True,
+    ) -> SplitKvPrefillPlan:
+        if block_size not in (4, 8, 16, 32, 64):
+            raise ValueError(f"Split-KV Prefill supports block_size in (4, 8, 16, 32, 64), got {block_size}")
+        cu_q = as_boundaries(cu_seqlens_q, name="cu_seqlens_q")
+        cu_k = as_boundaries(cu_seqlens_k, name="cu_seqlens_k")
+        if len(cu_q) != len(cu_k):
+            raise ValueError("cu_seqlens_q and cu_seqlens_k must have identical length")
+        batch = len(cu_q) - 1
+        offsets = (
+            (0,) * batch
+            if q_causal_offsets is None
+            else _as_nonnegative(q_causal_offsets, entries=batch, name="q_causal_offsets")
+        )
+        rows: list[tuple[int, int, int, int, int]] = []
+        max_seq_kvt = 1
+        max_edges = 0
+        for seq in range(batch):
+            qs, qe = cu_q[seq], cu_q[seq + 1]
+            ks, ke = cu_k[seq], cu_k[seq + 1]
+            q_len = qe - qs
+            k_len = ke - ks
+            off = offsets[seq]
+            n_kv_tiles = (k_len + _BN_KV - 1) // _BN_KV
+            if n_kv_tiles > max_seq_kvt:
+                max_seq_kvt = n_kv_tiles
+            n_q_tiles = (q_len + _BM_Q - 1) // _BM_Q
+            for qt_loc in range(n_q_tiles):
+                loc_q = qt_loc * _BM_Q
+                qt_len = min(_BM_Q, q_len - loc_q)
+                qt_causal = off + loc_q
+                rows.append((qs + loc_q, qt_len, qt_causal, ks, k_len))
+                kvt_bound = n_kv_tiles
+                if causal:
+                    # Causal blocks strictly cannot exceed floor((qt_causal + qt_len - 1) / 64) + 1 tiles.
+                    kvt_bound = min(kvt_bound, (qt_causal + qt_len + _BN_KV - 1) // _BN_KV)
+                max_edges += min(kvt_bound, qt_len * top_k)
+        return cls(
+            block_size=block_size,
+            total_queries=cu_q[-1],
+            total_keys=cu_k[-1],
+            num_q_tiles=len(rows),
+            max_seq_kv_tiles=max_seq_kvt,
+            max_edges_per_topk_cap=max(1, max_edges),
+            q_tile_static_rows=tuple(rows),
+        )
+
+
+@dataclass
+class SplitKvPrefillScheduleWorkspace:
+    """Reusable GPU buffers for zero-allocation, zero-D2H-sync, CUDA-Graph-safe schedule building."""
+
+    plan: SplitKvPrefillPlan
+    device: torch.device
+    q_tile_static: torch.Tensor  # [num_q_tiles, 5] int32
+    q_tile_meta: torch.Tensor  # [num_q_tiles, 5] int32
+    edge_kv_meta: torch.Tensor  # [max_edges, 3] int32
+    edge_masks: torch.Tensor  # [max_edges, 2 or 64] int32
+    edge_counter: torch.Tensor  # [1] int32
+
+    @classmethod
+    def from_plan(cls, plan: SplitKvPrefillPlan, device: torch.device | str) -> SplitKvPrefillScheduleWorkspace:
+        dev = torch.device(device)
+        mask_cols = 2 if plan.block_size == _BN_KV else _BM_Q
+        cap = plan.max_edges_per_topk_cap
+        return cls(
+            plan=plan,
+            device=dev,
+            q_tile_static=torch.tensor(plan.q_tile_static_rows, dtype=torch.int32, device=dev).contiguous(),
+            q_tile_meta=torch.empty((plan.num_q_tiles, 5), dtype=torch.int32, device=dev),
+            edge_kv_meta=torch.empty((cap, 3), dtype=torch.int32, device=dev),
+            edge_masks=torch.empty((cap, mask_cols), dtype=torch.int32, device=dev),
+            edge_counter=torch.zeros((1,), dtype=torch.int32, device=dev),
+        )
+
+
+class Sm90BuildPrefillScheduleKernel:
+    """Pure-Python Hopper SM90 CuTeDSL zero-D2H-sync GPU schedule builder (1 CTA per Q-tile).
+
+    Eliminates global ``torch.unique`` sorting and host synchronization by building each
+    64-row Q-tile's sorted hitting KV-tile CSR adjacency directly in shared memory via
+    a compact bitset (256B-2KB SMEM, supporting up to 1M-token sequences).
+    """
+
+    def __init__(self, *, block_size: int, max_kv_tiles_cap: int, causal: bool):
+        self.block_size = block_size
+        self.causal = causal
+        self.subs_per_tile = _BN_KV // block_size
+        self.subs_shift = self.subs_per_tile.bit_length() - 1
+        self.max_kv_tiles_cap = max_kv_tiles_cap
+        self.max_kv_words = (max_kv_tiles_cap + 31) // 32
+        self.mask_cols = 2 if block_size == _BN_KV else _BM_Q
+        self.threads_per_cta = 128
+        self.shared_storage = None
+        self.dynamic_smem_bytes = 0
+
+    @cute.jit
+    def __call__(
+        self,
+        block_ids: cute.Tensor,  # [T_q, top_k] i32
+        q_tile_static: cute.Tensor,  # [num_q_tiles, 5] i32
+        q_tile_meta_out: cute.Tensor,  # [num_q_tiles, 5] i32
+        edge_kv_meta_out: cute.Tensor,  # [cap_edges, 3] i32
+        edge_masks_out: cute.Tensor,  # [cap_edges, mask_cols] i32
+        edge_counter: cute.Tensor,  # [1] i32
+        num_q_tiles: cutlass.Int32,
+        top_k: cutlass.Int32,
+        stream: cuda.CUstream,
+    ):
+        i32 = cutlass.Int32
+        u32 = cutlass.Uint32
+
+        @cute.struct
+        class SharedStorage:
+            active_bits: cute.struct.Align[cute.struct.MemRange[u32, self.max_kv_words], 16]
+            word_excl: cute.struct.Align[cute.struct.MemRange[i32, self.max_kv_words], 16]
+            kvt_to_slot: cute.struct.Align[cute.struct.MemRange[i32, self.max_kv_tiles_cap], 16]
+            warp_sums: cute.struct.Align[cute.struct.MemRange[i32, 4], 16]
+            e_start_box: cute.struct.Align[cute.struct.MemRange[i32, 1], 16]
+
+        self.shared_storage = SharedStorage
+        self.dynamic_smem_bytes = SharedStorage.size_in_bytes()
+        assert self.dynamic_smem_bytes <= SM90_OPTIN_SMEM_LIMIT_BYTES
+
+        self.kernel(
+            block_ids,
+            q_tile_static,
+            q_tile_meta_out,
+            edge_kv_meta_out,
+            edge_masks_out,
+            edge_counter,
+            top_k,
+        ).launch(
+            grid=(num_q_tiles, 1, 1),
+            block=(self.threads_per_cta, 1, 1),
+            cluster=(1, 1, 1),
+            smem=self.dynamic_smem_bytes,
+            stream=stream,
+        )
+
+    @cute.kernel
+    def kernel(
+        self,
+        block_ids: cute.Tensor,
+        q_tile_static: cute.Tensor,
+        q_tile_meta_out: cute.Tensor,
+        edge_kv_meta_out: cute.Tensor,
+        edge_masks_out: cute.Tensor,
+        edge_counter: cute.Tensor,
+        top_k: cutlass.Int32,
+    ):
+        tidx, _, _ = cute.arch.thread_idx()
+        qt_idx, _, _ = cute.arch.block_idx()
+        warp_idx = tidx >> cutlass.Int32(5)
+        lane = tidx & cutlass.Int32(31)
+
+        smem = cutlass_memory.SmemAllocator()
+        storage = smem.allocate(self.shared_storage)
+        s_active = storage.active_bits.get_tensor(cute.make_layout((self.max_kv_words,)))
+        s_word_excl = storage.word_excl.get_tensor(cute.make_layout((self.max_kv_words,)))
+        s_kvt_to_slot = storage.kvt_to_slot.get_tensor(cute.make_layout((self.max_kv_tiles_cap,)))
+        s_warp_sums = storage.warp_sums.get_tensor(cute.make_layout((4,)))
+        s_e_start = storage.e_start_box.get_tensor(cute.make_layout((1,)))
+
+        q_start = q_tile_static[qt_idx, cutlass.Int32(0)]
+        q_len = q_tile_static[qt_idx, cutlass.Int32(1)]
+        q_causal = q_tile_static[qt_idx, cutlass.Int32(2)]
+        k_seq_start = q_tile_static[qt_idx, cutlass.Int32(3)]
+        k_seq_len = q_tile_static[qt_idx, cutlass.Int32(4)]
+
+        n_kv_tiles = (k_seq_len + cutlass.Int32(_BN_KV - 1)) >> cutlass.Int32(6)
+        if cutlass.const_expr(self.causal):
+            causal_kvt = (q_causal + q_len + cutlass.Int32(_BN_KV - 1)) >> cutlass.Int32(6)
+            if causal_kvt < n_kv_tiles:
+                n_kv_tiles = causal_kvt
+        n_words = (n_kv_tiles + cutlass.Int32(31)) >> cutlass.Int32(5)
+        num_batches = (n_words + cutlass.Int32(127)) >> cutlass.Int32(7)
+
+        # Pass 1: Clear SMEM bitset and mark all KV tiles hit by this Q-tile (100% coalesced block_ids read).
+        for b in cutlass.range(num_batches, unroll=1):
+            w = b * cutlass.Int32(128) + tidx
+            if w < n_words:
+                s_active[w] = cutlass.Uint32(0)
+        cute.arch.sync_threads()
+
+        total_slots = q_len * top_k
+        idx = tidx
+        while idx < total_slots:
+            qr = idx // top_k
+            kc = idx - qr * top_k
+            bid = block_ids[q_start + qr, kc]
+            if bid >= cutlass.Int32(0):
+                kvt = bid >> cutlass.Int32(self.subs_shift)
+                if kvt < n_kv_tiles:
+                    w_i = kvt >> cutlass.Int32(5)
+                    b_mask = cutlass.Uint32(1) << cutlass.Uint32(kvt & cutlass.Int32(31))
+                    cute.arch.atomic_or(s_active.iterator + w_i, b_mask, scope="cta")
+            idx = idx + cutlass.Int32(128)
+        cute.arch.sync_threads()
+
+        # Pass 2: CTA prefix sum of popc(s_active[w]) -> sorted local_slot + single atomicAdd global allocation.
+        running_cnt = cutlass.Int32(0)
+        for b in cutlass.range(num_batches, unroll=1):
+            w = b * cutlass.Int32(128) + tidx
+            bits = s_active[w] if w < n_words else cutlass.Uint32(0)
+            cnt = cutlass.Int32(cute.arch.popc(bits))
+            val = cnt
+            for delta in cutlass.range_constexpr(5):
+                off = 1 << delta
+                up = cute.arch.shuffle_sync_up(val, offset=off)
+                if lane >= cutlass.Int32(off):
+                    val = val + up
+            warp_excl = val - cnt
+            if lane == cutlass.Int32(31):
+                s_warp_sums[warp_idx] = val
+            cute.arch.sync_threads()
+            ws0 = s_warp_sums[cutlass.Int32(0)]
+            ws1 = s_warp_sums[cutlass.Int32(1)]
+            ws2 = s_warp_sums[cutlass.Int32(2)]
+            ws3 = s_warp_sums[cutlass.Int32(3)]
+            w_pref = cutlass.Int32(0)
+            if warp_idx == cutlass.Int32(1):
+                w_pref = ws0
+            elif warp_idx == cutlass.Int32(2):
+                w_pref = ws0 + ws1
+            elif warp_idx == cutlass.Int32(3):
+                w_pref = ws0 + ws1 + ws2
+            if w < n_words:
+                s_word_excl[w] = running_cnt + w_pref + warp_excl
+            running_cnt = running_cnt + ws0 + ws1 + ws2 + ws3
+            cute.arch.sync_threads()
+
+        if tidx == cutlass.Int32(0):
+            e_s = cutlass.Int32(0)
+            if running_cnt > cutlass.Int32(0):
+                e_s = cute.arch.atomic_add(edge_counter.iterator, running_cnt, scope="gpu")
+            s_e_start[cutlass.Int32(0)] = e_s
+            q_tile_meta_out[qt_idx, cutlass.Int32(0)] = q_start
+            q_tile_meta_out[qt_idx, cutlass.Int32(1)] = q_len
+            q_tile_meta_out[qt_idx, cutlass.Int32(2)] = q_causal
+            q_tile_meta_out[qt_idx, cutlass.Int32(3)] = e_s
+            q_tile_meta_out[qt_idx, cutlass.Int32(4)] = e_s + running_cnt
+        cute.arch.sync_threads()
+
+        if running_cnt > cutlass.Int32(0):
+            e_start = s_e_start[cutlass.Int32(0)]
+            for b in cutlass.range(num_batches, unroll=1):
+                w = b * cutlass.Int32(128) + tidx
+                if w < n_words:
+                    bits = s_active[w]
+                    loc_slot = s_word_excl[w]
+                    while bits != cutlass.Uint32(0):
+                        lsb = bits & (cutlass.Uint32(0) - bits)
+                        bit_pos = cutlass.Int32(cute.arch.popc(lsb - cutlass.Uint32(1)))
+                        kvt = (w << cutlass.Int32(5)) + bit_pos
+                        s_kvt_to_slot[kvt] = loc_slot
+                        e_glob = e_start + loc_slot
+                        k_loc_tok = kvt << cutlass.Int32(6)
+                        k_rem = k_seq_len - k_loc_tok
+                        k_tlen = cutlass.Int32(_BN_KV) if k_rem > cutlass.Int32(_BN_KV) else k_rem
+                        edge_kv_meta_out[e_glob, cutlass.Int32(0)] = k_seq_start + k_loc_tok
+                        edge_kv_meta_out[e_glob, cutlass.Int32(1)] = k_tlen
+                        edge_kv_meta_out[e_glob, cutlass.Int32(2)] = k_loc_tok
+                        if cutlass.const_expr(self.block_size == _BN_KV):
+                            edge_masks_out[e_glob, cutlass.Int32(0)] = cutlass.Int32(0)
+                            edge_masks_out[e_glob, cutlass.Int32(1)] = cutlass.Int32(0)
+                        loc_slot = loc_slot + cutlass.Int32(1)
+                        bits = bits ^ lsb
+
+            if cutlass.const_expr(self.block_size < _BN_KV):
+                total_m = running_cnt * cutlass.Int32(_BM_Q)
+                m_idx = tidx
+                while m_idx < total_m:
+                    edge_masks_out[e_start + (m_idx >> cutlass.Int32(6)), m_idx & cutlass.Int32(63)] = cutlass.Int32(0)
+                    m_idx = m_idx + cutlass.Int32(128)
+            cute.arch.sync_threads()
+
+            # Pass 3: Scatter exact per-edge masks (L1/L2 cached block_ids re-read, 0 host sync!).
+            idx2 = tidx
+            while idx2 < total_slots:
+                qr = idx2 // top_k
+                kc = idx2 - qr * top_k
+                bid = block_ids[q_start + qr, kc]
+                if bid >= cutlass.Int32(0):
+                    kvt = bid >> cutlass.Int32(self.subs_shift)
+                    if kvt < n_kv_tiles:
+                        e_glob = e_start + s_kvt_to_slot[kvt]
+                        if cutlass.const_expr(self.block_size == _BN_KV):
+                            word_i = qr >> cutlass.Int32(5)
+                            bit_m = cutlass.Int32(1) << (qr & cutlass.Int32(31))
+                            off64 = cutlass.Int64(e_glob) * cutlass.Int64(2) + cutlass.Int64(word_i)
+                            cute.arch.atomic_or(edge_masks_out.iterator + off64, bit_m, scope="gpu")
+                        else:
+                            sub_bit = bid & cutlass.Int32(self.subs_per_tile - 1)
+                            bit_m = cutlass.Int32(1) << sub_bit
+                            off64 = cutlass.Int64(e_glob) * cutlass.Int64(_BM_Q) + cutlass.Int64(qr)
+                            cute.arch.atomic_or(edge_masks_out.iterator + off64, bit_m, scope="gpu")
+                idx2 = idx2 + cutlass.Int32(128)
+
+
+def _get_compiled_build_sched(block_size: int, max_seq_kv_tiles: int, causal: bool):
+    # Bucket max_kv_tiles_cap into 3 SMEM tiers: <=128K (2048), <=512K (8192), <=1M (16384).
+    if max_seq_kv_tiles <= 2048:
+        cap = 2048
+    elif max_seq_kv_tiles <= 8192:
+        cap = 8192
+    elif max_seq_kv_tiles <= 16384:
+        cap = 16384
+    else:
+        return None
+    key = (block_size, cap, causal)
+    compiled = _compiled_build_sched_cache.get(key)
+    if compiled is not None:
+        return compiled
+    kernel = Sm90BuildPrefillScheduleKernel(block_size=block_size, max_kv_tiles_cap=cap, causal=causal)
+    mask_cols = 2 if block_size == _BN_KV else _BM_Q
+    bids_fake = make_fake_compact_tensor(cutlass.Int32, (cute.sym_int(), cute.sym_int()), stride_order=(1, 0), assumed_align=4)
+    qstat_fake = make_fake_compact_tensor(cutlass.Int32, (cute.sym_int(), 5), stride_order=(1, 0), assumed_align=4)
+    qmeta_fake = make_fake_compact_tensor(cutlass.Int32, (cute.sym_int(), 5), stride_order=(1, 0), assumed_align=4)
+    ekv_fake = make_fake_compact_tensor(cutlass.Int32, (cute.sym_int(), 3), stride_order=(1, 0), assumed_align=4)
+    emask_fake = make_fake_compact_tensor(cutlass.Int32, (cute.sym_int(), mask_cols), stride_order=(1, 0), assumed_align=4)
+    ecnt_fake = make_fake_compact_tensor(cutlass.Int32, (1,), assumed_align=4)
+    stream_fake = make_fake_stream(use_tvm_ffi_env_stream=True)
+    compiled = cute.compile[(cute.GPUArch(TARGET_ARCH), cute.EnableTVMFFI(True))](
+        kernel,
+        bids_fake,
+        qstat_fake,
+        qmeta_fake,
+        ekv_fake,
+        emask_fake,
+        ecnt_fake,
+        cutlass.Int32(1),
+        cutlass.Int32(1),
+        stream_fake,
+    )
+    _compiled_build_sched_cache[key] = compiled
+    return compiled
 
 
 @torch.no_grad()
@@ -444,11 +818,69 @@ def build_split_kv_prefill_schedule(
     cu_seqlens_k: torch.Tensor | Sequence[int],
     block_size: int,
     q_causal_offsets: torch.Tensor | Sequence[int] | None = None,
+    causal: bool = True,
+    plan: SplitKvPrefillPlan | None = None,
+    schedule_workspace: SplitKvPrefillScheduleWorkspace | None = None,
 ) -> SplitKvPrefillSchedule:
-    """Build GPU-vectorized Q-tile -> sorted KV-tile CSR schedule with exact per-query bitmasks."""
+    """Build Q-tile -> sorted KV-tile CSR schedule via zero-D2H-sync SM90 CuTeDSL kernel.
+
+    Pass a reusable ``schedule_workspace`` (created from ``SplitKvPrefillPlan``) for
+    zero-allocation, zero-D2H-sync, CUDA-Graph-capturable schedule building.
+    """
 
     if block_size not in (4, 8, 16, 32, 64):
         raise ValueError(f"Split-KV Prefill supports block_size in (4, 8, 16, 32, 64), got {block_size}")
+    if block_ids.ndim != 2 or block_ids.dtype != torch.int32 or not block_ids.is_cuda or not block_ids.is_contiguous():
+        raise ValueError("block_ids must be a contiguous 2D int32 CUDA tensor [T_q, top_k]")
+
+    top_k = int(block_ids.shape[1])
+    if schedule_workspace is not None:
+        plan = schedule_workspace.plan
+    elif plan is None:
+        plan = SplitKvPrefillPlan.from_cu_seqlens(
+            cu_seqlens_q,
+            cu_seqlens_k,
+            block_size=block_size,
+            top_k=top_k,
+            q_causal_offsets=q_causal_offsets,
+            causal=causal,
+        )
+
+    if block_ids.shape[0] != plan.total_queries:
+        raise ValueError(f"block_ids rows {block_ids.shape[0]} != total_queries {plan.total_queries}")
+
+    # Fast Path: Pure-Python CuTeDSL zero-D2H-sync GPU schedule builder (supports up to 1M tokens/seq!).
+    if plan.max_seq_kv_tiles <= 16384 and torch.cuda.get_device_capability(block_ids.device) == (9, 0):
+        compiled = _get_compiled_build_sched(plan.block_size, plan.max_seq_kv_tiles, bool(causal))
+        if compiled is not None:
+            ws = schedule_workspace
+            if ws is None:
+                ws = SplitKvPrefillScheduleWorkspace.from_plan(plan, block_ids.device)
+            elif ws.device != block_ids.device or ws.plan != plan:
+                raise ValueError("schedule_workspace device or plan does not match inputs")
+            ws.edge_counter.zero_()
+            compiled(
+                block_ids,
+                ws.q_tile_static,
+                ws.q_tile_meta,
+                ws.edge_kv_meta,
+                ws.edge_masks,
+                ws.edge_counter,
+                cutlass.Int32(plan.num_q_tiles),
+                cutlass.Int32(top_k),
+            )
+            return SplitKvPrefillSchedule(
+                block_size=plan.block_size,
+                total_queries=plan.total_queries,
+                total_keys=plan.total_keys,
+                num_q_tiles=plan.num_q_tiles,
+                num_edges=plan.max_edges_per_topk_cap,
+                q_tile_meta=ws.q_tile_meta,
+                edge_kv_meta=ws.edge_kv_meta,
+                edge_masks=ws.edge_masks,
+            )
+
+    # Fallback for >1M-token single sequences (PyTorch vectorized path).
     cu_q = as_boundaries(cu_seqlens_q, name="cu_seqlens_q")
     cu_k = as_boundaries(cu_seqlens_k, name="cu_seqlens_k")
     batch = len(cu_q) - 1
@@ -461,6 +893,7 @@ def build_split_kv_prefill_schedule(
     )
     device = block_ids.device
     subs_per_tile = _BN_KV // block_size
+    mask_cols = 2 if block_size == _BN_KV else _BM_Q
 
     q_tile_rows: list[tuple[int, int, int]] = []
     q_row_to_tile = torch.empty(total_q, dtype=torch.int64, device=device)
@@ -514,7 +947,7 @@ def build_split_kv_prefill_schedule(
             num_edges=0,
             q_tile_meta=torch.cat([qt_base_t, zeros], dim=1).contiguous(),
             edge_kv_meta=torch.empty((0, 3), dtype=torch.int32, device=device),
-            edge_masks=torch.empty((0, _BM_Q), dtype=torch.int32, device=device),
+            edge_masks=torch.empty((0, mask_cols), dtype=torch.int32, device=device),
         )
 
     nz_q, nz_k = valid_mask.nonzero(as_tuple=True)
@@ -532,7 +965,6 @@ def build_split_kv_prefill_schedule(
     glob_kvt = seq_kv_base_t[nz_seq] + loc_kvt
     q_in_t = q_row_in_tile[nz_q]
 
-    # Sort by (glob_qt outer, glob_kvt inner)
     stride_k = total_kv_tiles + 1
     edge_keys = glob_qt * stride_k + glob_kvt
     uniq_keys, inv_edge = torch.unique(edge_keys, sorted=True, return_inverse=True)
@@ -540,16 +972,25 @@ def build_split_kv_prefill_schedule(
     edge_qt = uniq_keys // stride_k
     edge_kvt = uniq_keys % stride_k
 
-    # Deduplicated exact bitmask [num_edges, 64]
-    bit_key = (inv_edge * _BM_Q + q_in_t) * subs_per_tile + sub_bit
-    uniq_bit_key = torch.unique(bit_key, sorted=False)
-    u_sub = uniq_bit_key % subs_per_tile
-    u_slot = uniq_bit_key // subs_per_tile
-    edge_masks_flat = torch.zeros(num_edges * _BM_Q, dtype=torch.int32, device=device)
-    edge_masks_flat.scatter_add_(0, u_slot, (torch.ones_like(u_sub, dtype=torch.int32) << u_sub.to(torch.int32)))
-    edge_masks = edge_masks_flat.view(num_edges, _BM_Q).contiguous()
+    if block_size == _BN_KV:
+        bit_key = inv_edge * _BM_Q + q_in_t
+        uniq_bit_key = torch.unique(bit_key, sorted=False)
+        u_qr = uniq_bit_key % _BM_Q
+        u_edge = uniq_bit_key // _BM_Q
+        u_word = u_qr // 32
+        u_bit = u_qr % 32
+        edge_masks_flat = torch.zeros(num_edges * 2, dtype=torch.int64, device=device)
+        edge_masks_flat.scatter_add_(0, u_edge * 2 + u_word, (torch.ones_like(u_bit, dtype=torch.int64) << u_bit))
+        edge_masks = edge_masks_flat.to(torch.int32).view(num_edges, 2).contiguous()
+    else:
+        bit_key = (inv_edge * _BM_Q + q_in_t) * subs_per_tile + sub_bit
+        uniq_bit_key = torch.unique(bit_key, sorted=False)
+        u_sub = uniq_bit_key % subs_per_tile
+        u_slot = uniq_bit_key // subs_per_tile
+        edge_masks_flat = torch.zeros(num_edges * _BM_Q, dtype=torch.int32, device=device)
+        edge_masks_flat.scatter_add_(0, u_slot, (torch.ones_like(u_sub, dtype=torch.int32) << u_sub.to(torch.int32)))
+        edge_masks = edge_masks_flat.view(num_edges, _BM_Q).contiguous()
 
-    # Per-Q-tile CSR offsets [num_q_tiles]
     qt_counts = torch.zeros(num_q_tiles, dtype=torch.int32, device=device)
     uniq_qt, cnts = torch.unique_consecutive(edge_qt, return_counts=True)
     qt_counts[uniq_qt] = cnts.to(torch.int32)
@@ -557,7 +998,6 @@ def build_split_kv_prefill_schedule(
     qt_starts = qt_ends - qt_counts
     q_tile_meta = torch.cat([qt_base_t, qt_starts.unsqueeze(1), qt_ends.unsqueeze(1)], dim=1).contiguous()
 
-    # Edge KV metadata [num_edges, 3]: (k_tok_start, k_tok_len, k_local_tok_start)
     e_seq = torch.searchsorted(seq_kv_base_t, edge_kvt, right=True) - 1
     e_loc_kvt = edge_kvt - seq_kv_base_t[e_seq]
     e_loc_tok = e_loc_kvt * _BN_KV
@@ -606,7 +1046,7 @@ class Sm90SplitKvPrefillKernel:
         self.direct_output = direct_output
         self.bm = _BM_Q
         self.bn = _BN_KV
-        self.kv_stages = 2
+        self.kv_stages = 3
         self.threads_per_cta = (1 + num_math_wgs) * THREADS_PER_WARP_GROUP
         self.math_signaling_threads = 4 * num_math_wgs
         self.shared_storage = None
@@ -638,10 +1078,10 @@ class Sm90SplitKvPrefillKernel:
     ):
         bf16 = cutlass.BFloat16
         f32 = cutlass.Float32
-        k_major = warpgroup.OperandMajorMode.K
-        mn_major = warpgroup.OperandMajorMode.MN
-        row_major = utils.LayoutEnum.ROW_MAJOR
-        col_major = utils.LayoutEnum.COL_MAJOR
+        k_major = cute.nvgpu.OperandMajorMode.K
+        mn_major = cute.nvgpu.OperandMajorMode.MN
+        row_major = tensor_utils.LayoutEnum.ROW_MAJOR
+        col_major = tensor_utils.LayoutEnum.COL_MAJOR
 
         k_gmem = cute.make_tensor(
             k_in.iterator,
@@ -748,7 +1188,7 @@ class Sm90SplitKvPrefillKernel:
         warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
         wg_idx = cute.arch.make_warp_uniform(tidx // cutlass.Int32(THREADS_PER_WARP_GROUP))
 
-        smem = utils.SmemAllocator()
+        smem = cutlass_memory.SmemAllocator()
         storage = smem.allocate(self.shared_storage)
         s_q = storage.q.get_tensor(q_smem_layout.outer, swizzle=q_smem_layout.inner)
         s_k = storage.k.get_tensor(k_smem_layout.outer, swizzle=k_smem_layout.inner)
@@ -891,8 +1331,6 @@ class Sm90SplitKvPrefillKernel:
             while e < e_end:
                 k_tok_len = edge_kv_meta[e, cutlass.Int32(1)]
                 k_local_start = edge_kv_meta[e, cutlass.Int32(2)]
-                mask_m0 = edge_masks[e, m0]
-                mask_m1 = edge_masks[e, m1]
 
                 kh = k_consumer.wait_and_advance()
                 vh = v_consumer.wait_and_advance()
@@ -910,26 +1348,96 @@ class Sm90SplitKvPrefillKernel:
 
                 row_max0 = neg_inf
                 row_max1 = neg_inf
-                for no in cutlass.range_constexpr(self.bn // 8):
-                    for ni in cutlass.range_constexpr(2):
-                        n_col = cutlass.Int32(no * 8 + ni) + tid_in_grp * cutlass.Int32(2)
-                        sub_idx = n_col >> cutlass.Int32(self.block_shift)
-                        sub_bit_m = cutlass.Int32(1) << sub_idx
-                        k_in_range = n_col < k_tok_len
-                        k_loc_pos = k_local_start + n_col
-
-                        ok0 = k_in_range & (m0 < q_tok_len) & ((mask_m0 & sub_bit_m) != cutlass.Int32(0))
-                        ok1 = k_in_range & (m1 < q_tok_len) & ((mask_m1 & sub_bit_m) != cutlass.Int32(0))
-                        if cutlass.const_expr(self.causal):
-                            ok0 = ok0 & (k_loc_pos <= q_pos0)
-                            ok1 = ok1 & (k_loc_pos <= q_pos1)
-
-                        s0 = acc_s[((ni, 0, no), 0, 0)] * sm_scale_log2 if ok0 else neg_inf
-                        s1 = acc_s[((ni, 1, no), 0, 0)] * sm_scale_log2 if ok1 else neg_inf
-                        acc_s[((ni, 0, no), 0, 0)] = s0
-                        acc_s[((ni, 1, no), 0, 0)] = s1
-                        row_max0 = _fmax_f32(row_max0, s0)
-                        row_max1 = _fmax_f32(row_max1, s1)
+                if cutlass.const_expr(self.block_size == _BN_KV):
+                    # Compact 64-bit per-edge query bitmask (edge_masks[e, 0..1]) -> 32x less mask traffic!
+                    w0 = edge_masks[e, m0 >> cutlass.Int32(5)]
+                    w1 = edge_masks[e, m1 >> cutlass.Int32(5)]
+                    row_ok0 = (m0 < q_tok_len) & (((w0 >> (m0 & cutlass.Int32(31))) & cutlass.Int32(1)) != cutlass.Int32(0))
+                    row_ok1 = (m1 < q_tok_len) & (((w1 >> (m1 & cutlass.Int32(31))) & cutlass.Int32(1)) != cutlass.Int32(0))
+                    is_full_interior = k_tok_len == cutlass.Int32(_BN_KV)
+                    if cutlass.const_expr(self.causal):
+                        is_full_interior = is_full_interior & (
+                            k_local_start + cutlass.Int32(_BN_KV - 1) <= q_causal_start
+                        )
+                    if is_full_interior:
+                        # Fast path (~98% of tiles): zero per-token masking inside inner loop!
+                        for no in cutlass.range_constexpr(self.bn // 8):
+                            for ni in cutlass.range_constexpr(2):
+                                s0 = acc_s[((ni, 0, no), 0, 0)] * sm_scale_log2 if row_ok0 else neg_inf
+                                s1 = acc_s[((ni, 1, no), 0, 0)] * sm_scale_log2 if row_ok1 else neg_inf
+                                acc_s[((ni, 0, no), 0, 0)] = s0
+                                acc_s[((ni, 1, no), 0, 0)] = s1
+                                row_max0 = _fmax_f32(row_max0, s0)
+                                row_max1 = _fmax_f32(row_max1, s1)
+                    else:
+                        for no in cutlass.range_constexpr(self.bn // 8):
+                            for ni in cutlass.range_constexpr(2):
+                                n_col = cutlass.Int32(no * 8 + ni) + tid_in_grp * cutlass.Int32(2)
+                                k_in_range = n_col < k_tok_len
+                                k_loc_pos = k_local_start + n_col
+                                ok0 = k_in_range & row_ok0
+                                ok1 = k_in_range & row_ok1
+                                if cutlass.const_expr(self.causal):
+                                    ok0 = ok0 & (k_loc_pos <= q_pos0)
+                                    ok1 = ok1 & (k_loc_pos <= q_pos1)
+                                s0 = acc_s[((ni, 0, no), 0, 0)] * sm_scale_log2 if ok0 else neg_inf
+                                s1 = acc_s[((ni, 1, no), 0, 0)] * sm_scale_log2 if ok1 else neg_inf
+                                acc_s[((ni, 0, no), 0, 0)] = s0
+                                acc_s[((ni, 1, no), 0, 0)] = s1
+                                row_max0 = _fmax_f32(row_max0, s0)
+                                row_max1 = _fmax_f32(row_max1, s1)
+                else:
+                    mask_m0 = edge_masks[e, m0]
+                    mask_m1 = edge_masks[e, m1]
+                    is_full_interior = k_tok_len == cutlass.Int32(_BN_KV)
+                    if cutlass.const_expr(self.causal):
+                        is_full_interior = is_full_interior & (
+                            k_local_start + cutlass.Int32(_BN_KV - 1) <= q_causal_start
+                        )
+                    sub_half_b4 = tid_in_grp >> cutlass.Int32(1)  # 0 or 1 (only used for block_size == 4)
+                    if is_full_interior:
+                        # Compile-time sub-block bitmask extraction + zero per-token causal/range checks!
+                        for no in cutlass.range_constexpr(self.bn // 8):
+                            if cutlass.const_expr(self.block_size >= 8):
+                                sub_bit_c = 1 << ((no * 8) >> self.block_shift)
+                                ok0 = (m0 < q_tok_len) & ((mask_m0 & cutlass.Int32(sub_bit_c)) != cutlass.Int32(0))
+                                ok1 = (m1 < q_tok_len) & ((mask_m1 & cutlass.Int32(sub_bit_c)) != cutlass.Int32(0))
+                            else:
+                                sub_bit_d = cutlass.Int32(1) << (cutlass.Int32(no * 2) + sub_half_b4)
+                                ok0 = (m0 < q_tok_len) & ((mask_m0 & sub_bit_d) != cutlass.Int32(0))
+                                ok1 = (m1 < q_tok_len) & ((mask_m1 & sub_bit_d) != cutlass.Int32(0))
+                            for ni in cutlass.range_constexpr(2):
+                                s0 = acc_s[((ni, 0, no), 0, 0)] * sm_scale_log2 if ok0 else neg_inf
+                                s1 = acc_s[((ni, 1, no), 0, 0)] * sm_scale_log2 if ok1 else neg_inf
+                                acc_s[((ni, 0, no), 0, 0)] = s0
+                                acc_s[((ni, 1, no), 0, 0)] = s1
+                                row_max0 = _fmax_f32(row_max0, s0)
+                                row_max1 = _fmax_f32(row_max1, s1)
+                    else:
+                        for no in cutlass.range_constexpr(self.bn // 8):
+                            if cutlass.const_expr(self.block_size >= 8):
+                                sub_bit_c = 1 << ((no * 8) >> self.block_shift)
+                                blk_ok0 = (m0 < q_tok_len) & ((mask_m0 & cutlass.Int32(sub_bit_c)) != cutlass.Int32(0))
+                                blk_ok1 = (m1 < q_tok_len) & ((mask_m1 & cutlass.Int32(sub_bit_c)) != cutlass.Int32(0))
+                            else:
+                                sub_bit_d = cutlass.Int32(1) << (cutlass.Int32(no * 2) + sub_half_b4)
+                                blk_ok0 = (m0 < q_tok_len) & ((mask_m0 & sub_bit_d) != cutlass.Int32(0))
+                                blk_ok1 = (m1 < q_tok_len) & ((mask_m1 & sub_bit_d) != cutlass.Int32(0))
+                            for ni in cutlass.range_constexpr(2):
+                                n_col = cutlass.Int32(no * 8 + ni) + tid_in_grp * cutlass.Int32(2)
+                                k_in_range = n_col < k_tok_len
+                                k_loc_pos = k_local_start + n_col
+                                ok0 = k_in_range & blk_ok0
+                                ok1 = k_in_range & blk_ok1
+                                if cutlass.const_expr(self.causal):
+                                    ok0 = ok0 & (k_loc_pos <= q_pos0)
+                                    ok1 = ok1 & (k_loc_pos <= q_pos1)
+                                s0 = acc_s[((ni, 0, no), 0, 0)] * sm_scale_log2 if ok0 else neg_inf
+                                s1 = acc_s[((ni, 1, no), 0, 0)] * sm_scale_log2 if ok1 else neg_inf
+                                acc_s[((ni, 0, no), 0, 0)] = s0
+                                acc_s[((ni, 1, no), 0, 0)] = s1
+                                row_max0 = _fmax_f32(row_max0, s0)
+                                row_max1 = _fmax_f32(row_max1, s1)
 
                 row_max0 = _fmax_f32(row_max0, cute.arch.shuffle_sync_bfly(row_max0, offset=1))
                 row_max0 = _fmax_f32(row_max0, cute.arch.shuffle_sync_bfly(row_max0, offset=2))
@@ -1052,10 +1560,11 @@ class Sm90KvOuterDecodeTmaKernel:
     the entire split loop (zero intermediate HBM traffic), and writes ``partial_O`` once.
     """
 
-    def __init__(self, *, head_dim: int, gqa_group: int, causal: bool):
+    def __init__(self, *, head_dim: int, gqa_group: int, causal: bool, direct_output: bool = False):
         self.head_dim = head_dim
         self.gqa_group = gqa_group
         self.causal = causal
+        self.direct_output = direct_output
         self.bm = _BM_Q
         self.bn = _BN_KV
         self.kv_stages = 2
@@ -1074,7 +1583,9 @@ class Sm90KvOuterDecodeTmaKernel:
         v_in: cute.Tensor,  # [T_k, H_kv, D] bf16
         block_ids: cute.Tensor,  # [T_q, top_k] i32
         decode_meta: cute.Tensor,  # [T_q, 3] i32: (k_seq_start, k_seq_len, q_causal_pos)
-        partial_o: cute.Tensor,  # [S, H_q, T_q, D] f32
+        out_bf16: cute.Tensor,  # [T_q, H_q, D] bf16 (when direct_output=True)
+        lse_out: cute.Tensor,  # [T_q, H_q] f32
+        partial_o: cute.Tensor,  # [S, H_q, T_q, D] f32 (when direct_output=False)
         partial_lse: cute.Tensor,  # [S, H_q, T_q] f32
         num_splits: cutlass.Int32,
         total_queries: cutlass.Int32,
@@ -1086,10 +1597,10 @@ class Sm90KvOuterDecodeTmaKernel:
     ):
         bf16 = cutlass.BFloat16
         f32 = cutlass.Float32
-        k_major = warpgroup.OperandMajorMode.K
-        mn_major = warpgroup.OperandMajorMode.MN
-        row_major = utils.LayoutEnum.ROW_MAJOR
-        col_major = utils.LayoutEnum.COL_MAJOR
+        k_major = cute.nvgpu.OperandMajorMode.K
+        mn_major = cute.nvgpu.OperandMajorMode.MN
+        row_major = tensor_utils.LayoutEnum.ROW_MAJOR
+        col_major = tensor_utils.LayoutEnum.COL_MAJOR
 
         k_gmem = cute.make_tensor(
             k_in.iterator,
@@ -1138,6 +1649,8 @@ class Sm90KvOuterDecodeTmaKernel:
             q_in,
             block_ids,
             decode_meta,
+            out_bf16,
+            lse_out,
             partial_o,
             partial_lse,
             num_splits,
@@ -1158,7 +1671,6 @@ class Sm90KvOuterDecodeTmaKernel:
             cluster=(1, 1, 1),
             smem=self.dynamic_smem_bytes,
             stream=stream,
-            min_blocks_per_mp=2,
         )
 
     @cute.kernel
@@ -1167,6 +1679,8 @@ class Sm90KvOuterDecodeTmaKernel:
         q_in: cute.Tensor,
         block_ids: cute.Tensor,
         decode_meta: cute.Tensor,
+        out_bf16: cute.Tensor,
+        lse_out: cute.Tensor,
         partial_o: cute.Tensor,
         partial_lse: cute.Tensor,
         num_splits: cutlass.Int32,
@@ -1187,7 +1701,7 @@ class Sm90KvOuterDecodeTmaKernel:
         warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
         wg_idx = cute.arch.make_warp_uniform(tidx // cutlass.Int32(THREADS_PER_WARP_GROUP))
 
-        smem = utils.SmemAllocator()
+        smem = cutlass_memory.SmemAllocator()
         storage = smem.allocate(self.shared_storage)
         s_q = storage.q.get_tensor(q_smem_layout.outer, swizzle=q_smem_layout.inner)
         s_k = storage.k.get_tensor(k_smem_layout.outer, swizzle=k_smem_layout.inner)
@@ -1234,6 +1748,7 @@ class Sm90KvOuterDecodeTmaKernel:
         v_head_tma = v_tma_tensor[(None, None, h_kv)]
 
         if wg_idx == cutlass.Int32(0):
+            cute.arch.setmaxregister_decrease(40)
             if warp_idx == cutlass.Int32(0):
                 s_i = slot_start
                 while s_i < slot_end:
@@ -1267,6 +1782,7 @@ class Sm90KvOuterDecodeTmaKernel:
                             vh.commit()
                     s_i = s_i + cutlass.Int32(1)
         else:
+            cute.arch.setmaxregister_increase(216)
             wg_tidx = tidx - cutlass.Int32(THREADS_PER_WARP_GROUP)
             wg_warp = wg_tidx >> cutlass.Int32(5)
             lane = wg_tidx & cutlass.Int32(31)
@@ -1307,7 +1823,7 @@ class Sm90KvOuterDecodeTmaKernel:
             neg_inf = cutlass.Float32(_NEG_INF)
             zero_f32 = cutlass.Float32(0.0)
             one_f32 = cutlass.Float32(1.0)
-            for item in cutlass.range_constexpr(cute.size(acc_o)):
+            for item in cutlass.range(cute.size(acc_o), unroll_full=True):
                 acc_o[item] = zero_f32
             m_run0 = neg_inf
             m_run1 = neg_inf
@@ -1405,26 +1921,60 @@ class Sm90KvOuterDecodeTmaKernel:
                         vh.release()
                 s_i = s_i + cutlass.Int32(1)
 
-            # Epilogue: write normalized partial_O and partial_LSE ONCE per CTA!
-            if (m0 < cutlass.Int32(self.gqa_group)) & (l_run0 > zero_f32):
+            # Epilogue: write ONCE per CTA (either direct BF16 out or partial_O for Phase 2)!
+            if m0 < cutlass.Int32(self.gqa_group):
                 hq0 = h_q_base + m0
-                inv_l0 = one_f32 / l_run0
-                for do in cutlass.range_constexpr(self.head_dim // 8):
-                    for di in cutlass.range_constexpr(2):
-                        d_col = cutlass.Int32(do * 8 + di) + tid_in_grp * cutlass.Int32(2)
-                        partial_o[split_id, hq0, q_row, d_col] = acc_o[((di, 0, do), 0, 0)] * inv_l0
-                if tid_in_grp == cutlass.Int32(0):
-                    partial_lse[split_id, hq0, q_row] = m_run0 + _log2_f32(l_run0)
+                if cutlass.const_expr(self.direct_output):
+                    if l_run0 > zero_f32:
+                        inv_l0 = one_f32 / l_run0
+                        for do in cutlass.range_constexpr(self.head_dim // 8):
+                            for di in cutlass.range_constexpr(2):
+                                d_col = cutlass.Int32(do * 8 + di) + tid_in_grp * cutlass.Int32(2)
+                                out_bf16[q_row, hq0, d_col] = cutlass.BFloat16(acc_o[((di, 0, do), 0, 0)] * inv_l0)
+                        if tid_in_grp == cutlass.Int32(0):
+                            lse_out[q_row, hq0] = (m_run0 + _log2_f32(l_run0)) * cutlass.Float32(_LN2)
+                    else:
+                        for do in cutlass.range_constexpr(self.head_dim // 8):
+                            for di in cutlass.range_constexpr(2):
+                                d_col = cutlass.Int32(do * 8 + di) + tid_in_grp * cutlass.Int32(2)
+                                out_bf16[q_row, hq0, d_col] = zero_bf16
+                        if tid_in_grp == cutlass.Int32(0):
+                            lse_out[q_row, hq0] = neg_inf
+                elif l_run0 > zero_f32:
+                    inv_l0 = one_f32 / l_run0
+                    for do in cutlass.range_constexpr(self.head_dim // 8):
+                        for di in cutlass.range_constexpr(2):
+                            d_col = cutlass.Int32(do * 8 + di) + tid_in_grp * cutlass.Int32(2)
+                            partial_o[split_id, hq0, q_row, d_col] = acc_o[((di, 0, do), 0, 0)] * inv_l0
+                    if tid_in_grp == cutlass.Int32(0):
+                        partial_lse[split_id, hq0, q_row] = m_run0 + _log2_f32(l_run0)
 
-            if (m1 < cutlass.Int32(self.gqa_group)) & (l_run1 > zero_f32):
+            if m1 < cutlass.Int32(self.gqa_group):
                 hq1 = h_q_base + m1
-                inv_l1 = one_f32 / l_run1
-                for do in cutlass.range_constexpr(self.head_dim // 8):
-                    for di in cutlass.range_constexpr(2):
-                        d_col = cutlass.Int32(do * 8 + di) + tid_in_grp * cutlass.Int32(2)
-                        partial_o[split_id, hq1, q_row, d_col] = acc_o[((di, 1, do), 0, 0)] * inv_l1
-                if tid_in_grp == cutlass.Int32(0):
-                    partial_lse[split_id, hq1, q_row] = m_run1 + _log2_f32(l_run1)
+                if cutlass.const_expr(self.direct_output):
+                    if l_run1 > zero_f32:
+                        inv_l1 = one_f32 / l_run1
+                        for do in cutlass.range_constexpr(self.head_dim // 8):
+                            for di in cutlass.range_constexpr(2):
+                                d_col = cutlass.Int32(do * 8 + di) + tid_in_grp * cutlass.Int32(2)
+                                out_bf16[q_row, hq1, d_col] = cutlass.BFloat16(acc_o[((di, 1, do), 0, 0)] * inv_l1)
+                        if tid_in_grp == cutlass.Int32(0):
+                            lse_out[q_row, hq1] = (m_run1 + _log2_f32(l_run1)) * cutlass.Float32(_LN2)
+                    else:
+                        for do in cutlass.range_constexpr(self.head_dim // 8):
+                            for di in cutlass.range_constexpr(2):
+                                d_col = cutlass.Int32(do * 8 + di) + tid_in_grp * cutlass.Int32(2)
+                                out_bf16[q_row, hq1, d_col] = zero_bf16
+                        if tid_in_grp == cutlass.Int32(0):
+                            lse_out[q_row, hq1] = neg_inf
+                elif l_run1 > zero_f32:
+                    inv_l1 = one_f32 / l_run1
+                    for do in cutlass.range_constexpr(self.head_dim // 8):
+                        for di in cutlass.range_constexpr(2):
+                            d_col = cutlass.Int32(do * 8 + di) + tid_in_grp * cutlass.Int32(2)
+                            partial_o[split_id, hq1, q_row, d_col] = acc_o[((di, 1, do), 0, 0)] * inv_l1
+                    if tid_in_grp == cutlass.Int32(0):
+                        partial_lse[split_id, hq1, q_row] = m_run1 + _log2_f32(l_run1)
 
 
 class Sm90KvOuterDecodeGatherKernel:
@@ -1435,13 +1985,16 @@ class Sm90KvOuterDecodeGatherKernel:
     then executes the exact same GQA-packed in-register FlashAttention WGMMA loop!
     """
 
-    def __init__(self, *, head_dim: int, block_size: int, gqa_group: int, causal: bool):
+    def __init__(
+        self, *, head_dim: int, block_size: int, gqa_group: int, causal: bool, direct_output: bool = False
+    ):
         self.head_dim = head_dim
         self.block_size = block_size
         self.block_shift = block_size.bit_length() - 1
         self.pack_b = _BN_KV // block_size
         self.gqa_group = gqa_group
         self.causal = causal
+        self.direct_output = direct_output
         self.bm = _BM_Q
         self.bn = _BN_KV
         self.threads_per_cta = THREADS_PER_WARP_GROUP
@@ -1456,6 +2009,8 @@ class Sm90KvOuterDecodeGatherKernel:
         v_in: cute.Tensor,
         block_ids: cute.Tensor,
         decode_meta: cute.Tensor,
+        out_bf16: cute.Tensor,
+        lse_out: cute.Tensor,
         partial_o: cute.Tensor,
         partial_lse: cute.Tensor,
         num_splits: cutlass.Int32,
@@ -1468,10 +2023,10 @@ class Sm90KvOuterDecodeGatherKernel:
         bf16 = cutlass.BFloat16
         f32 = cutlass.Float32
         i32 = cutlass.Int32
-        k_major = warpgroup.OperandMajorMode.K
-        mn_major = warpgroup.OperandMajorMode.MN
-        row_major = utils.LayoutEnum.ROW_MAJOR
-        col_major = utils.LayoutEnum.COL_MAJOR
+        k_major = cute.nvgpu.OperandMajorMode.K
+        mn_major = cute.nvgpu.OperandMajorMode.MN
+        row_major = tensor_utils.LayoutEnum.ROW_MAJOR
+        col_major = tensor_utils.LayoutEnum.COL_MAJOR
 
         qk_mma = sm90_utils.make_trivial_tiled_mma(
             bf16, bf16, k_major, k_major, f32, (1, 1, 1), (self.bm, self.bn), warpgroup.OperandSource.SMEM
@@ -1501,6 +2056,8 @@ class Sm90KvOuterDecodeGatherKernel:
             v_in,
             block_ids,
             decode_meta,
+            out_bf16,
+            lse_out,
             partial_o,
             partial_lse,
             num_splits,
@@ -1528,6 +2085,8 @@ class Sm90KvOuterDecodeGatherKernel:
         v_in: cute.Tensor,
         block_ids: cute.Tensor,
         decode_meta: cute.Tensor,
+        out_bf16: cute.Tensor,
+        lse_out: cute.Tensor,
         partial_o: cute.Tensor,
         partial_lse: cute.Tensor,
         num_splits: cutlass.Int32,
@@ -1548,7 +2107,7 @@ class Sm90KvOuterDecodeGatherKernel:
         m0 = wg_warp * cutlass.Int32(16) + group_id
         m1 = m0 + cutlass.Int32(8)
 
-        smem = utils.SmemAllocator()
+        smem = cutlass_memory.SmemAllocator()
         storage = smem.allocate(self.shared_storage)
         s_tok_valid = storage.tok_valid.get_tensor(cute.make_layout((self.bn,)))
         s_q = storage.q.get_tensor(q_smem_layout.outer, swizzle=q_smem_layout.inner)
@@ -1593,7 +2152,7 @@ class Sm90KvOuterDecodeGatherKernel:
         neg_inf = cutlass.Float32(_NEG_INF)
         zero_f32 = cutlass.Float32(0.0)
         one_f32 = cutlass.Float32(1.0)
-        for item in cutlass.range_constexpr(cute.size(acc_o)):
+        for item in cutlass.range(cute.size(acc_o), unroll_full=True):
             acc_o[item] = zero_f32
         m_run0 = neg_inf
         m_run1 = neg_inf
@@ -1720,26 +2279,60 @@ class Sm90KvOuterDecodeGatherKernel:
 
             s_base = s_base + cutlass.Int32(self.pack_b)
 
-        # Epilogue: write normalized partial_O and partial_LSE ONCE per CTA!
-        if (m0 < cutlass.Int32(self.gqa_group)) & (l_run0 > zero_f32):
+        # Epilogue: write ONCE per CTA (direct BF16 out when num_splits==1, or partial_O for Phase 2)!
+        if m0 < cutlass.Int32(self.gqa_group):
             hq0 = h_q_base + m0
-            inv_l0 = one_f32 / l_run0
-            for do in cutlass.range_constexpr(self.head_dim // 8):
-                for di in cutlass.range_constexpr(2):
-                    d_col = cutlass.Int32(do * 8 + di) + tid_in_grp * cutlass.Int32(2)
-                    partial_o[split_id, hq0, q_row, d_col] = acc_o[((di, 0, do), 0, 0)] * inv_l0
-            if tid_in_grp == cutlass.Int32(0):
-                partial_lse[split_id, hq0, q_row] = m_run0 + _log2_f32(l_run0)
+            if cutlass.const_expr(self.direct_output):
+                if l_run0 > zero_f32:
+                    inv_l0 = one_f32 / l_run0
+                    for do in cutlass.range_constexpr(self.head_dim // 8):
+                        for di in cutlass.range_constexpr(2):
+                            d_col = cutlass.Int32(do * 8 + di) + tid_in_grp * cutlass.Int32(2)
+                            out_bf16[q_row, hq0, d_col] = cutlass.BFloat16(acc_o[((di, 0, do), 0, 0)] * inv_l0)
+                    if tid_in_grp == cutlass.Int32(0):
+                        lse_out[q_row, hq0] = (m_run0 + _log2_f32(l_run0)) * cutlass.Float32(_LN2)
+                else:
+                    for do in cutlass.range_constexpr(self.head_dim // 8):
+                        for di in cutlass.range_constexpr(2):
+                            d_col = cutlass.Int32(do * 8 + di) + tid_in_grp * cutlass.Int32(2)
+                            out_bf16[q_row, hq0, d_col] = zero_bf16
+                    if tid_in_grp == cutlass.Int32(0):
+                        lse_out[q_row, hq0] = neg_inf
+            elif l_run0 > zero_f32:
+                inv_l0 = one_f32 / l_run0
+                for do in cutlass.range_constexpr(self.head_dim // 8):
+                    for di in cutlass.range_constexpr(2):
+                        d_col = cutlass.Int32(do * 8 + di) + tid_in_grp * cutlass.Int32(2)
+                        partial_o[split_id, hq0, q_row, d_col] = acc_o[((di, 0, do), 0, 0)] * inv_l0
+                if tid_in_grp == cutlass.Int32(0):
+                    partial_lse[split_id, hq0, q_row] = m_run0 + _log2_f32(l_run0)
 
-        if (m1 < cutlass.Int32(self.gqa_group)) & (l_run1 > zero_f32):
+        if m1 < cutlass.Int32(self.gqa_group):
             hq1 = h_q_base + m1
-            inv_l1 = one_f32 / l_run1
-            for do in cutlass.range_constexpr(self.head_dim // 8):
-                for di in cutlass.range_constexpr(2):
-                    d_col = cutlass.Int32(do * 8 + di) + tid_in_grp * cutlass.Int32(2)
-                    partial_o[split_id, hq1, q_row, d_col] = acc_o[((di, 1, do), 0, 0)] * inv_l1
-            if tid_in_grp == cutlass.Int32(0):
-                partial_lse[split_id, hq1, q_row] = m_run1 + _log2_f32(l_run1)
+            if cutlass.const_expr(self.direct_output):
+                if l_run1 > zero_f32:
+                    inv_l1 = one_f32 / l_run1
+                    for do in cutlass.range_constexpr(self.head_dim // 8):
+                        for di in cutlass.range_constexpr(2):
+                            d_col = cutlass.Int32(do * 8 + di) + tid_in_grp * cutlass.Int32(2)
+                            out_bf16[q_row, hq1, d_col] = cutlass.BFloat16(acc_o[((di, 1, do), 0, 0)] * inv_l1)
+                    if tid_in_grp == cutlass.Int32(0):
+                        lse_out[q_row, hq1] = (m_run1 + _log2_f32(l_run1)) * cutlass.Float32(_LN2)
+                else:
+                    for do in cutlass.range_constexpr(self.head_dim // 8):
+                        for di in cutlass.range_constexpr(2):
+                            d_col = cutlass.Int32(do * 8 + di) + tid_in_grp * cutlass.Int32(2)
+                            out_bf16[q_row, hq1, d_col] = zero_bf16
+                    if tid_in_grp == cutlass.Int32(0):
+                        lse_out[q_row, hq1] = neg_inf
+            elif l_run1 > zero_f32:
+                inv_l1 = one_f32 / l_run1
+                for do in cutlass.range_constexpr(self.head_dim // 8):
+                    for di in cutlass.range_constexpr(2):
+                        d_col = cutlass.Int32(do * 8 + di) + tid_in_grp * cutlass.Int32(2)
+                        partial_o[split_id, hq1, q_row, d_col] = acc_o[((di, 1, do), 0, 0)] * inv_l1
+                if tid_in_grp == cutlass.Int32(0):
+                    partial_lse[split_id, hq1, q_row] = m_run1 + _log2_f32(l_run1)
 
 
 class Sm90KvOuterPhase1Kernel:
@@ -1797,10 +2390,10 @@ class Sm90KvOuterPhase1Kernel:
         bf16 = cutlass.BFloat16
         f32 = cutlass.Float32
         i32 = cutlass.Int32
-        k_major = warpgroup.OperandMajorMode.K
-        mn_major = warpgroup.OperandMajorMode.MN
-        row_major = utils.LayoutEnum.ROW_MAJOR
-        col_major = utils.LayoutEnum.COL_MAJOR
+        k_major = cute.nvgpu.OperandMajorMode.K
+        mn_major = cute.nvgpu.OperandMajorMode.MN
+        row_major = tensor_utils.LayoutEnum.ROW_MAJOR
+        col_major = tensor_utils.LayoutEnum.COL_MAJOR
 
         q_gmem = cute.make_tensor(
             q_in.iterator,
@@ -1854,7 +2447,8 @@ class Sm90KvOuterPhase1Kernel:
             q: cute.struct.Align[cute.struct.MemRange[bf16, cute.cosize(q_smem_layout)], SMEM_ALIGNMENT_BYTES]
             k: cute.struct.Align[cute.struct.MemRange[bf16, cute.cosize(k_smem_layout)], SMEM_ALIGNMENT_BYTES]
             v: cute.struct.Align[cute.struct.MemRange[bf16, cute.cosize(v_smem_layout)], SMEM_ALIGNMENT_BYTES]
-            o_buf: cute.struct.Align[cute.struct.MemRange[f32, self.bm * self.head_dim], 128]
+            # 16-row staged O buffer (8 KiB at D=128) keeps total SMEM <= 108 KiB -> 2 CTAs/SM occupancy!
+            o_buf: cute.struct.Align[cute.struct.MemRange[f32, 16 * self.head_dim], 128]
 
         self.shared_storage = SharedStorage
         self.dynamic_smem_bytes = SharedStorage.size_in_bytes()
@@ -1917,7 +2511,7 @@ class Sm90KvOuterPhase1Kernel:
         warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
         wg_idx = cute.arch.make_warp_uniform(tidx // cutlass.Int32(THREADS_PER_WARP_GROUP))
 
-        smem = utils.SmemAllocator()
+        smem = cutlass_memory.SmemAllocator()
         storage = smem.allocate(self.shared_storage)
         s_mask = storage.s_mask.get_tensor(cute.make_layout((self.bm,)))
         s_row_m = storage.s_row_m.get_tensor(cute.make_layout((self.bm,)))
@@ -1925,7 +2519,7 @@ class Sm90KvOuterPhase1Kernel:
         s_q = storage.q.get_tensor(q_smem_layout.outer, swizzle=q_smem_layout.inner)
         s_k = storage.k.get_tensor(k_smem_layout.outer, swizzle=k_smem_layout.inner)
         s_v = storage.v.get_tensor(v_smem_layout.outer, swizzle=v_smem_layout.inner)
-        s_o_buf = storage.o_buf.get_tensor(cute.make_layout((self.bm, self.head_dim), stride=(self.head_dim, 1)))
+        s_o_buf = storage.o_buf.get_tensor(cute.make_layout((16, self.head_dim), stride=(self.head_dim, 1)))
 
         kv_start = shard_kv_offsets[shard_id]
         kv_end = shard_kv_offsets[shard_id + cutlass.Int32(1)]
@@ -2142,49 +2736,51 @@ class Sm90KvOuterPhase1Kernel:
                         warpgroup.commit_group()
                         warpgroup.wait_group(0)
 
-                        # Stage acc_o + row stats into SMEM so all 32 warp lanes do 100%-coalesced 128B RMW!
-                        for do in cutlass.range_constexpr(self.head_dim // 8):
-                            for di in cutlass.range_constexpr(2):
-                                d_col = cutlass.Int32(do * 8 + di) + tid_in_grp * cutlass.Int32(2)
-                                s_o_buf[m0, d_col] = acc_o[((di, 0, do), 0, 0)]
-                                s_o_buf[m1, d_col] = acc_o[((di, 1, do), 0, 0)]
+                        # Stage acc_o in 4x16-row chunks (8 KiB SMEM -> 2 CTAs/SM) with 100%-coalesced partial_o RMW!
                         if tid_in_grp == cutlass.Int32(0):
                             s_row_m[m0] = row_max0
                             s_row_l[m0] = row_sum0
                             s_row_m[m1] = row_max1
                             s_row_l[m1] = row_sum1
-                        wg_bar.sync()
+                        for w_chunk in cutlass.range_constexpr(4):
+                            if wg_warp == cutlass.Int32(w_chunk):
+                                for do in cutlass.range_constexpr(self.head_dim // 8):
+                                    for di in cutlass.range_constexpr(2):
+                                        d_col = cutlass.Int32(do * 8 + di) + tid_in_grp * cutlass.Int32(2)
+                                        s_o_buf[group_id, d_col] = acc_o[((di, 0, do), 0, 0)]
+                                        s_o_buf[group_id + cutlass.Int32(8), d_col] = acc_o[((di, 1, do), 0, 0)]
+                            wg_bar.sync()
 
-                        # Warp-wide 100% coalesced partial_o merge: 32 consecutive lanes per row, 4 warps x 16 steps.
-                        for r_step in cutlass.range_constexpr(self.bm // 4):
-                            row = cutlass.Int32(r_step * 4) + wg_warp
-                            if row < q_tok_len:
-                                r_sum = s_row_l[row]
-                                if r_sum > zero_f32:
-                                    r_max = s_row_m[row]
-                                    qg = q_tok_start + row
-                                    lse_prev = partial_lse[shard_id, h_q, qg]
-                                    lse_tile = r_max + _log2_f32(r_sum)
-                                    if lse_prev == neg_inf:
-                                        inv_l = one_f32 / r_sum
-                                        for r in cutlass.range_constexpr(elems_per_lane):
-                                            d = lane + cutlass.Int32(r * 32)
-                                            partial_o[shard_id, h_q, qg, d] = s_o_buf[row, d] * inv_l
-                                        if lane == cutlass.Int32(0):
-                                            partial_lse[shard_id, h_q, qg] = lse_tile
-                                    else:
-                                        lse_hi = _fmax_f32(lse_prev, lse_tile)
-                                        lse_lo = lse_prev + lse_tile - lse_hi
-                                        lse_new = lse_hi + _log2_f32(one_f32 + _exp2_f32(lse_lo - lse_hi))
-                                        alpha = _exp2_f32(lse_prev - lse_new)
-                                        beta = _exp2_f32(r_max - lse_new)
-                                        for r in cutlass.range_constexpr(elems_per_lane):
-                                            d = lane + cutlass.Int32(r * 32)
-                                            prev_v = partial_o[shard_id, h_q, qg, d]
-                                            partial_o[shard_id, h_q, qg, d] = alpha * prev_v + beta * s_o_buf[row, d]
-                                        if lane == cutlass.Int32(0):
-                                            partial_lse[shard_id, h_q, qg] = lse_new
-                        wg_bar.sync()
+                            for r_step in cutlass.range_constexpr(4):
+                                local_r = cutlass.Int32(r_step * 4) + wg_warp
+                                row = cutlass.Int32(w_chunk * 16) + local_r
+                                if row < q_tok_len:
+                                    r_sum = s_row_l[row]
+                                    if r_sum > zero_f32:
+                                        r_max = s_row_m[row]
+                                        qg = q_tok_start + row
+                                        lse_prev = partial_lse[shard_id, h_q, qg]
+                                        lse_tile = r_max + _log2_f32(r_sum)
+                                        if lse_prev == neg_inf:
+                                            inv_l = one_f32 / r_sum
+                                            for r in cutlass.range_constexpr(elems_per_lane):
+                                                d = lane + cutlass.Int32(r * 32)
+                                                partial_o[shard_id, h_q, qg, d] = s_o_buf[local_r, d] * inv_l
+                                            if lane == cutlass.Int32(0):
+                                                partial_lse[shard_id, h_q, qg] = lse_tile
+                                        else:
+                                            lse_hi = _fmax_f32(lse_prev, lse_tile)
+                                            lse_lo = lse_prev + lse_tile - lse_hi
+                                            lse_new = lse_hi + _log2_f32(one_f32 + _exp2_f32(lse_lo - lse_hi))
+                                            alpha = _exp2_f32(lse_prev - lse_new)
+                                            beta = _exp2_f32(r_max - lse_new)
+                                            for r in cutlass.range_constexpr(elems_per_lane):
+                                                d = lane + cutlass.Int32(r * 32)
+                                                prev_v = partial_o[shard_id, h_q, qg, d]
+                                                partial_o[shard_id, h_q, qg, d] = alpha * prev_v + beta * s_o_buf[local_r, d]
+                                            if lane == cutlass.Int32(0):
+                                                partial_lse[shard_id, h_q, qg] = lse_new
+                            wg_bar.sync()
 
                     e = e + cutlass.Int32(1)
                 kh.release()
@@ -2368,7 +2964,8 @@ def _get_compiled_split_kv_prefill(head_dim: int, block_size: int, num_math_wgs:
     v_fake = make_fake_compact_tensor(cutlass.BFloat16, (cute.sym_int(), cute.sym_int(), head_dim), stride_order=(2, 1, 0), assumed_align=16)
     qt_meta_fake = make_fake_compact_tensor(cutlass.Int32, (cute.sym_int(), 5), stride_order=(1, 0), assumed_align=4)
     ekv_meta_fake = make_fake_compact_tensor(cutlass.Int32, (cute.sym_int(), 3), stride_order=(1, 0), assumed_align=4)
-    emask_fake = make_fake_compact_tensor(cutlass.Int32, (cute.sym_int(), _BM_Q), stride_order=(1, 0), assumed_align=4)
+    mask_cols = 2 if block_size == _BN_KV else _BM_Q
+    emask_fake = make_fake_compact_tensor(cutlass.Int32, (cute.sym_int(), mask_cols), stride_order=(1, 0), assumed_align=4)
     out_fake = make_fake_compact_tensor(cutlass.BFloat16, (cute.sym_int(), cute.sym_int(), head_dim), stride_order=(2, 1, 0), assumed_align=16)
     lse_fake = make_fake_compact_tensor(cutlass.Float32, (cute.sym_int(), cute.sym_int()), stride_order=(1, 0), assumed_align=4)
     po_fake = make_fake_compact_tensor(
@@ -2403,17 +3000,21 @@ def _get_compiled_split_kv_prefill(head_dim: int, block_size: int, num_math_wgs:
     return compiled
 
 
-def _get_compiled_decode_tma(head_dim: int, gqa_group: int, causal: bool):
-    key = (head_dim, gqa_group, causal)
+def _get_compiled_decode_tma(head_dim: int, gqa_group: int, causal: bool, direct_output: bool = False):
+    key = (head_dim, gqa_group, causal, direct_output)
     compiled = _compiled_decode_tma_cache.get(key)
     if compiled is not None:
         return compiled
-    kernel = Sm90KvOuterDecodeTmaKernel(head_dim=head_dim, gqa_group=gqa_group, causal=causal)
+    kernel = Sm90KvOuterDecodeTmaKernel(
+        head_dim=head_dim, gqa_group=gqa_group, causal=causal, direct_output=direct_output
+    )
     q_fake = make_fake_compact_tensor(cutlass.BFloat16, (cute.sym_int(), cute.sym_int(), head_dim), stride_order=(2, 1, 0), assumed_align=16)
     k_fake = make_fake_compact_tensor(cutlass.BFloat16, (cute.sym_int(), cute.sym_int(), head_dim), stride_order=(2, 1, 0), assumed_align=16)
     v_fake = make_fake_compact_tensor(cutlass.BFloat16, (cute.sym_int(), cute.sym_int(), head_dim), stride_order=(2, 1, 0), assumed_align=16)
     bids_fake = make_fake_compact_tensor(cutlass.Int32, (cute.sym_int(), cute.sym_int()), stride_order=(1, 0), assumed_align=4)
     meta_fake = make_fake_compact_tensor(cutlass.Int32, (cute.sym_int(), 3), stride_order=(1, 0), assumed_align=4)
+    out_fake = make_fake_compact_tensor(cutlass.BFloat16, (cute.sym_int(), cute.sym_int(), head_dim), stride_order=(2, 1, 0), assumed_align=16)
+    lse_fake = make_fake_compact_tensor(cutlass.Float32, (cute.sym_int(), cute.sym_int()), stride_order=(1, 0), assumed_align=4)
     po_fake = make_fake_compact_tensor(
         cutlass.Float32, (cute.sym_int(), cute.sym_int(), cute.sym_int(), head_dim), stride_order=(3, 2, 1, 0), assumed_align=16
     )
@@ -2428,6 +3029,8 @@ def _get_compiled_decode_tma(head_dim: int, gqa_group: int, causal: bool):
         v_fake,
         bids_fake,
         meta_fake,
+        out_fake,
+        lse_fake,
         po_fake,
         plse_fake,
         cutlass.Int32(1),
@@ -2442,17 +3045,23 @@ def _get_compiled_decode_tma(head_dim: int, gqa_group: int, causal: bool):
     return compiled
 
 
-def _get_compiled_decode_gather(head_dim: int, block_size: int, gqa_group: int, causal: bool):
-    key = (head_dim, block_size, gqa_group, causal)
+def _get_compiled_decode_gather(
+    head_dim: int, block_size: int, gqa_group: int, causal: bool, direct_output: bool = False
+):
+    key = (head_dim, block_size, gqa_group, causal, direct_output)
     compiled = _compiled_decode_gather_cache.get(key)
     if compiled is not None:
         return compiled
-    kernel = Sm90KvOuterDecodeGatherKernel(head_dim=head_dim, block_size=block_size, gqa_group=gqa_group, causal=causal)
+    kernel = Sm90KvOuterDecodeGatherKernel(
+        head_dim=head_dim, block_size=block_size, gqa_group=gqa_group, causal=causal, direct_output=direct_output
+    )
     q_fake = make_fake_compact_tensor(cutlass.BFloat16, (cute.sym_int(), cute.sym_int(), head_dim), stride_order=(2, 1, 0), assumed_align=16)
     k_fake = make_fake_compact_tensor(cutlass.BFloat16, (cute.sym_int(), cute.sym_int(), head_dim), stride_order=(2, 1, 0), assumed_align=16)
     v_fake = make_fake_compact_tensor(cutlass.BFloat16, (cute.sym_int(), cute.sym_int(), head_dim), stride_order=(2, 1, 0), assumed_align=16)
     bids_fake = make_fake_compact_tensor(cutlass.Int32, (cute.sym_int(), cute.sym_int()), stride_order=(1, 0), assumed_align=4)
     meta_fake = make_fake_compact_tensor(cutlass.Int32, (cute.sym_int(), 3), stride_order=(1, 0), assumed_align=4)
+    out_fake = make_fake_compact_tensor(cutlass.BFloat16, (cute.sym_int(), cute.sym_int(), head_dim), stride_order=(2, 1, 0), assumed_align=16)
+    lse_fake = make_fake_compact_tensor(cutlass.Float32, (cute.sym_int(), cute.sym_int()), stride_order=(1, 0), assumed_align=4)
     po_fake = make_fake_compact_tensor(
         cutlass.Float32, (cute.sym_int(), cute.sym_int(), cute.sym_int(), head_dim), stride_order=(3, 2, 1, 0), assumed_align=16
     )
@@ -2467,6 +3076,8 @@ def _get_compiled_decode_gather(head_dim: int, block_size: int, gqa_group: int, 
         v_fake,
         bids_fake,
         meta_fake,
+        out_fake,
+        lse_fake,
         po_fake,
         plse_fake,
         cutlass.Int32(1),
@@ -2525,6 +3136,7 @@ def sm90_kv_outer_sparse_attn(
     causal: bool = True,
     num_splits: int | None = None,
     schedule: KvOuterSchedule | SplitKvPrefillSchedule | None = None,
+    schedule_workspace: SplitKvPrefillScheduleWorkspace | None = None,
     workspace: KvOuterWorkspace | None = None,
     return_lse: bool = False,
     decode_fast_path: bool = True,
@@ -2583,7 +3195,7 @@ def sm90_kv_outer_sparse_attn(
         raise ValueError(f"schedule_mode must be 'auto', 'split_kv', or 'kv_outer', got {schedule_mode!r}")
 
     # --- Fast Path 1: GQA-Head-Packed Decode (zero schedule build, in-register online softmax) ---
-    if schedule is None and decode_fast_path and schedule_mode == "auto" and T_q <= 64 and gqa_group <= 64:
+    if schedule is None and decode_fast_path and schedule_mode == "auto" and gqa_group <= 64:
         if block_size is None:
             raise ValueError("block_size is required when schedule and BlockIndexerResult are not provided")
         cu_q_t = as_boundaries((0, T_q) if cu_seqlens_q is None else cu_seqlens_q, name="cu_seqlens_q")
@@ -2617,22 +3229,24 @@ def sm90_kv_outer_sparse_attn(
             ):
                 raise ValueError("workspace dimensions or device do not match inputs")
 
-            decode_meta = workspace._decode_meta
-            if decode_meta is None or decode_meta.shape != (T_q, 3):
-                decode_meta = workspace.prepare_decode_meta(cu_q_t, cu_k_t, offsets_t)
+            decode_meta = workspace.prepare_decode_meta(cu_q_t, cu_k_t, offsets_t)
 
+            direct_dec = eff_splits == 1
             po_view = workspace.partial_o[:eff_splits]
             plse_view = workspace.partial_lse[:eff_splits]
-            plse_view.fill_(_NEG_INF)
+            if not direct_dec:
+                plse_view.fill_(_NEG_INF)
 
             if block_size == _BN_KV:
-                dec_kernel = _get_compiled_decode_tma(D, gqa_group, bool(causal))
+                dec_kernel = _get_compiled_decode_tma(D, gqa_group, bool(causal), direct_dec)
                 dec_kernel(
                     q,
                     k,
                     v,
                     block_ids_t,
                     decode_meta,
+                    workspace.out,
+                    workspace.lse,
                     po_view,
                     plse_view,
                     cutlass.Int32(eff_splits),
@@ -2643,13 +3257,15 @@ def sm90_kv_outer_sparse_attn(
                     cutlass.Float32(float(sm_scale) * _LOG2E),
                 )
             else:
-                dec_kernel = _get_compiled_decode_gather(D, block_size, gqa_group, bool(causal))
+                dec_kernel = _get_compiled_decode_gather(D, block_size, gqa_group, bool(causal), direct_dec)
                 dec_kernel(
                     q,
                     k,
                     v,
                     block_ids_t,
                     decode_meta,
+                    workspace.out,
+                    workspace.lse,
                     po_view,
                     plse_view,
                     cutlass.Int32(eff_splits),
@@ -2659,16 +3275,17 @@ def sm90_kv_outer_sparse_attn(
                     cutlass.Float32(float(sm_scale) * _LOG2E),
                 )
 
-            phase2 = _get_compiled_phase2(D, bool(return_lse))
-            phase2(
-                po_view,
-                plse_view,
-                workspace.out,
-                workspace.lse,
-                cutlass.Int32(eff_splits),
-                cutlass.Int32(T_q),
-                cutlass.Int32(H_q),
-            )
+            if not direct_dec:
+                phase2 = _get_compiled_phase2(D, bool(return_lse))
+                phase2(
+                    po_view,
+                    plse_view,
+                    workspace.out,
+                    workspace.lse,
+                    cutlass.Int32(eff_splits),
+                    cutlass.Int32(T_q),
+                    cutlass.Int32(H_q),
+                )
             if return_lse:
                 return workspace.out, workspace.lse
             return workspace.out
@@ -2691,6 +3308,8 @@ def sm90_kv_outer_sparse_attn(
                 cu_seqlens_k=cu_seqlens_k,
                 block_size=block_size,
                 q_causal_offsets=q_causal_offsets,
+                causal=bool(causal),
+                schedule_workspace=schedule_workspace,
             )
         num_math_wgs = 2 if (gqa_group % 2 == 0) else 1
         head_groups = H_q // num_math_wgs
@@ -2914,7 +3533,10 @@ def reference_block_sparse_attn(
 __all__ = [
     "KvOuterSchedule",
     "KvOuterWorkspace",
+    "Sm90BuildPrefillScheduleKernel",
+    "SplitKvPrefillPlan",
     "SplitKvPrefillSchedule",
+    "SplitKvPrefillScheduleWorkspace",
     "Sm90KvOuterDecodeGatherKernel",
     "Sm90KvOuterDecodeTmaKernel",
     "Sm90KvOuterPhase1Kernel",
