@@ -336,21 +336,57 @@ class _DsaWindowMetadata:
 
 @dataclass(frozen=True, slots=True)
 class DsaSelectionWorkspace:
-    """Caller-owned outputs, compact-logit scratch, and CUDA graph constants."""
+    """Caller-owned outputs, compact-logit scratch, and CUDA graph constants.
+
+    Pass ``backend="sm90"`` to ``from_plan`` to use the Hopper SM90 pure-Python
+    CuTeDSL fused online Top-K indexer with zero FP32 compact-logit HBM scratch
+    (eliminating up to 8 GiB of scratch memory and supporting arbitrary
+    ``block_size`` and ``1 <= H <= 64``).
+    """
 
     plan: DsaSelectionPlan
     candidates: torch.Tensor
     block_ids: torch.Tensor
     scores: torch.Tensor
     windows: tuple[_DsaWindowMetadata, ...]
+    backend: str = "cudnn"
+    sm90_workspace: object | None = None
 
     @classmethod
-    def from_plan(cls, plan: DsaSelectionPlan, device: torch.device | str) -> DsaSelectionWorkspace:
+    def from_plan(
+        cls,
+        plan: DsaSelectionPlan,
+        device: torch.device | str,
+        *,
+        backend: str = "cudnn",
+    ) -> DsaSelectionWorkspace:
         if not isinstance(plan, DsaSelectionPlan):
             raise TypeError("plan must be a DsaSelectionPlan")
+        if backend not in ("cudnn", "sm90", "auto"):
+            raise ValueError(f"backend must be 'cudnn', 'sm90', or 'auto', got {backend!r}")
         resolved = torch.device(device)
         if resolved.type != "cuda":
             raise ValueError("cuDNN DSA selection workspace must be allocated on CUDA")
+
+        resolved_backend = backend
+        if resolved_backend == "auto":
+            cap = torch.cuda.get_device_capability(resolved)
+            resolved_backend = "sm90" if cap == (9, 0) else "cudnn"
+
+        if resolved_backend == "sm90":
+            from cula.ops.hybrid.sm90.block_indexer import BlockIndexerWorkspace
+
+            sm90_ws = BlockIndexerWorkspace.from_plan(plan, resolved)
+            return cls(
+                plan=plan,
+                candidates=torch.empty(0, dtype=torch.float32, device=resolved),
+                block_ids=sm90_ws.block_ids,
+                scores=sm90_ws.scores,
+                windows=(),
+                backend="sm90",
+                sm90_workspace=sm90_ws,
+            )
+
         metadata = []
         for window in plan.windows:
             q_offsets = None
@@ -370,6 +406,8 @@ class DsaSelectionWorkspace:
             block_ids=torch.empty((plan.total_queries, plan.top_k), dtype=torch.int32, device=resolved),
             scores=torch.empty((plan.total_queries, plan.top_k), dtype=torch.float32, device=resolved),
             windows=tuple(metadata),
+            backend="cudnn",
+            sm90_workspace=None,
         )
 
 
@@ -435,12 +473,16 @@ def _validate_selection_inputs(
             raise ValueError(f"workspace {name} must be on {qi.device}")
         if not tensor.is_contiguous():
             raise ValueError(f"workspace {name} must be contiguous")
-    if workspace.candidates.dtype != torch.float32 or workspace.candidates.numel() < plan.candidate_workspace_floats:
-        raise ValueError("workspace candidates must be a sufficiently large FP32 tensor")
     if workspace.block_ids.dtype != torch.int32 or workspace.block_ids.shape != (plan.total_queries, plan.top_k):
         raise ValueError("workspace block_ids has the wrong dtype or shape")
     if workspace.scores.dtype != torch.float32 or workspace.scores.shape != (plan.total_queries, plan.top_k):
         raise ValueError("workspace scores has the wrong dtype or shape")
+    if workspace.backend == "sm90":
+        if workspace.sm90_workspace is None:
+            raise ValueError("SM90 workspace backend requires an initialized sm90_workspace")
+        return
+    if workspace.candidates.dtype != torch.float32 or workspace.candidates.numel() < plan.candidate_workspace_floats:
+        raise ValueError("workspace candidates must be a sufficiently large FP32 tensor")
     if len(workspace.windows) != len(plan.windows):
         raise ValueError("workspace window metadata does not match the plan")
     for metadata, window in zip(workspace.windows, plan.windows):
@@ -492,6 +534,19 @@ def cudnn_dsa_select(
     if isinstance(sm_scale, bool) or not isinstance(sm_scale, int | float) or not math.isfinite(sm_scale):
         raise ValueError("sm_scale must be a finite host scalar")
     _validate_selection_inputs(qi, kbar, weights, plan=plan, workspace=workspace)
+
+    if workspace.backend == "sm90":
+        from cula.ops.hybrid.sm90.block_indexer import sm90_dsa_select
+
+        result = sm90_dsa_select(
+            qi,
+            kbar,
+            weights,
+            plan=plan,
+            workspace=workspace.sm90_workspace,
+            sm_scale=float(sm_scale),
+        )
+        return DsaSelectionResult(block_ids=result.block_ids, scores=result.scores)
 
     select = _load_cudnn_dsa_select()
     heads = int(qi.shape[1])

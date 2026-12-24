@@ -38,10 +38,11 @@ def _assert_attn_close(out: torch.Tensor, lse: torch.Tensor, ref_out: torch.Tens
         torch.testing.assert_close(lse[valid_lse], ref_lse[valid_lse], atol=2e-2, rtol=1e-2)
 
 
+@pytest.mark.parametrize("schedule_mode", ["split_kv", "kv_outer"])
 @pytest.mark.parametrize("block_size", [4, 16, 64])
 @pytest.mark.parametrize("D", [64, 128])
 @pytest.mark.parametrize("H_q,H_kv", [(8, 8), (16, 2)])
-def test_kv_outer_prefill_packed_varlen_and_offsets(block_size: int, D: int, H_q: int, H_kv: int):
+def test_kv_outer_prefill_packed_varlen_and_offsets(schedule_mode: str, block_size: int, D: int, H_q: int, H_kv: int):
     device = _require_sm90()
     torch.manual_seed(42 + block_size + D + H_q)
     # Packed 3-sequence workload with non-multiple-of-64 lengths and non-zero causal offsets
@@ -62,7 +63,8 @@ def test_kv_outer_prefill_packed_varlen_and_offsets(block_size: int, D: int, H_q
     k = torch.randn(cu_k_tok[-1], H_kv, D, dtype=torch.bfloat16, device=device)
     v = torch.randn(cu_k_tok[-1], H_kv, D, dtype=torch.bfloat16, device=device)
 
-    out, lse = sm90_kv_outer_sparse_attn(q, k, v, idx_res, num_splits=4, return_lse=True)
+    splits = 1 if schedule_mode == "split_kv" else 4
+    out, lse = sm90_kv_outer_sparse_attn(q, k, v, idx_res, num_splits=splits, schedule_mode=schedule_mode, return_lse=True)
     ref_out, ref_lse = reference_block_sparse_attn(
         q,
         k,
@@ -77,26 +79,27 @@ def test_kv_outer_prefill_packed_varlen_and_offsets(block_size: int, D: int, H_q
     _assert_attn_close(out, lse, ref_out, ref_lse)
 
 
+@pytest.mark.parametrize("block_size", [4, 16, 64])
 @pytest.mark.parametrize("num_splits", [1, 4, 8, 16])
-def test_kv_outer_long_context_decode_atomic_free_determinism(num_splits: int):
+def test_kv_outer_long_context_decode_atomic_free_determinism(block_size: int, num_splits: int):
     device = _require_sm90()
-    torch.manual_seed(909 + num_splits)
-    # Long-context Decode: B=2 sequences (T_q=1 each), 16K tokens per sequence, block_size=16, top_k=128
-    block_size = 16
-    cu_q = (0, 1, 2)
-    cu_k_tok = (0, 4096, 8192)
-    cu_k_blk = (0, 256, 512)
-    offsets = (4095, 4095)
+    torch.manual_seed(909 + block_size + num_splits)
+    # Long-context Decode across TMA (block_size=64) and Gather (block_size=4/16) GQA-packed fast paths
+    cu_q = (0, 1, 2, 4)  # mixes single-token decode (seq 0,1) and MTP-2 decode (seq 2)
+    cu_k_tok = (0, 4096, 8192, 12288)
+    cu_k_blk = tuple(x // block_size for x in cu_k_tok)
+    offsets = (4095, 4095, 4094)
     H_q, H_kv, D = 32, 4, 128
+    top_k = min(128, 4096 // block_size)
 
-    idx_plan = BlockIndexerPlan.from_cu_seqlens(cu_q, cu_k_blk, top_k=128, block_size=block_size, q_causal_offsets=offsets)
-    qi = torch.randn(2, 4, D, dtype=torch.bfloat16, device=device)
-    kbar = torch.randn(512, 1, D, dtype=torch.bfloat16, device=device)
+    idx_plan = BlockIndexerPlan.from_cu_seqlens(cu_q, cu_k_blk, top_k=top_k, block_size=block_size, q_causal_offsets=offsets)
+    qi = torch.randn(4, 4, D, dtype=torch.bfloat16, device=device)
+    kbar = torch.randn(cu_k_blk[-1], 1, D, dtype=torch.bfloat16, device=device)
     idx_res = sm90_msa_select(qi, kbar, plan=idx_plan, sm_scale=D**-0.5)
 
-    q = torch.randn(2, H_q, D, dtype=torch.bfloat16, device=device)
-    k = torch.randn(8192, H_kv, D, dtype=torch.bfloat16, device=device)
-    v = torch.randn(8192, H_kv, D, dtype=torch.bfloat16, device=device)
+    q = torch.randn(4, H_q, D, dtype=torch.bfloat16, device=device)
+    k = torch.randn(12288, H_kv, D, dtype=torch.bfloat16, device=device)
+    v = torch.randn(12288, H_kv, D, dtype=torch.bfloat16, device=device)
 
     out1, lse1 = sm90_kv_outer_sparse_attn(q, k, v, idx_res, num_splits=num_splits, return_lse=True)
     out2, lse2 = sm90_kv_outer_sparse_attn(q, k, v, idx_res, num_splits=num_splits, return_lse=True)

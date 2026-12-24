@@ -262,3 +262,28 @@ def test_index_share_cache_and_cuda_graph():
 
     ref_ids, ref_sc = reference_block_indexer(qi_new, kbar_new, weights_new, plan=plan)
     _assert_topk_match(g_res.block_ids, g_res.scores, ref_ids, ref_sc)
+
+
+def test_dsa_workspace_sm90_backend_routing():
+    device = _require_sm90()
+    torch.manual_seed(555)
+    # Verify drop-in routing through DsaSelectionWorkspace(..., backend="sm90") and cudnn_dsa_select
+    # with zero compact-logit scratch, including shapes cuDNN does not support (H=16, block_size=16).
+    plan = DsaSelectionPlan.from_cu_seqlens((0, 32, 96), (0, 32, 96), top_k=16, block_size=16, q_causal_offsets=(64, 128))
+    ws_sm90 = DsaSelectionWorkspace.from_plan(plan, device, backend="sm90")
+    assert ws_sm90.backend == "sm90"
+    assert ws_sm90.candidates.numel() == 0  # Zero compact-logit HBM scratch!
+
+    qi = torch.randn(plan.total_queries, 16, 128, dtype=torch.bfloat16, device=device)
+    kbar = torch.randn(plan.total_blocks, 1, 128, dtype=torch.bfloat16, device=device)
+    weights = torch.randn(plan.total_queries, 16, dtype=torch.float32, device=device)
+
+    res = cudnn_dsa_select(qi, kbar, weights, plan=plan, workspace=ws_sm90, sm_scale=0.25, deterministic=True)
+    ref_ids, ref_sc = reference_block_indexer(qi, kbar, weights, plan=plan, sm_scale=0.25, mode="dsa")
+    _assert_topk_match(res.block_ids, res.scores, ref_ids, ref_sc)
+
+    # Also verify backend="auto" resolves to "sm90" on Hopper
+    ws_auto = DsaSelectionWorkspace.from_plan(plan, device, backend="auto")
+    assert ws_auto.backend == "sm90"
+    assert ws_auto.candidates.numel() == 0
+

@@ -173,12 +173,21 @@ class CsaCPSelectionWorkspace:
     key_indices: torch.Tensor | None
 
     @classmethod
-    def from_plan(cls, plan: CsaCPSelectionPlan, device: torch.device | str, *, group=None) -> CsaCPSelectionWorkspace:
+    def from_plan(
+        cls,
+        plan: CsaCPSelectionPlan,
+        device: torch.device | str,
+        *,
+        group=None,
+        selection_backend: str = "cudnn",
+    ) -> CsaCPSelectionWorkspace:
         """Materialize a plan once for sequential reuse on this device/group.
 
         The returned workspace retains the plan, device routing indices and
         native scratch. Pass it directly to every compatible layer's execution;
-        do not call this factory inside the layer loop.
+        do not call this factory inside the layer loop. Set
+        ``selection_backend="sm90"`` on Hopper GPUs to eliminate the FP32
+        compact-logit HBM scratch buffer via the fused SM90 online Top-K kernel.
         """
         if not isinstance(plan, CsaCPSelectionPlan):
             raise TypeError("plan must be a CsaCPSelectionPlan")
@@ -188,7 +197,11 @@ class CsaCPSelectionWorkspace:
         if device.index is None:
             device = torch.device("cuda", torch.cuda.current_device())
         exchange = THDRedistributor(plan.exchange, device, group=group)
-        native = None if plan.selection is None else DsaSelectionWorkspace.from_plan(plan.selection, device)
+        native = (
+            None
+            if plan.selection is None
+            else DsaSelectionWorkspace.from_plan(plan.selection, device, backend=selection_backend)
+        )
         ranges, indices = plan.key_ranges, None
         key_slice = slice(0, 0)
         if ranges:
